@@ -82,88 +82,40 @@ uint8_t level_get_tile(uint16_t offset) {
  * tile of each column is found once per room and cached. Collision still reads
  * the room as it really is, so nothing about play changes.
  */
-#define FILL_BAND 4        /* how many of the room's last rows the fill cycles */
+#define FILL_BAND 4        /* how many rows above the floor the fill cycles */
 
-static uint8_t _column_floor_row[256];
-static uint8_t _room_ground_tile;      /* what a column with nothing in it gets */
-static int _room_content_bottom;       /* the lowest row of the room that holds anything */
-static int _column_floor_level = -1;
+/* Rooms are areas of one big grid, not separate maps, so "the bottom of the
+ * room" cannot be read from the level data: the same column usually carries
+ * another room far below. What the frame shows is the only honest guide, so
+ * the fill works from the drawn window: for each column, find the lowest tile
+ * the window actually holds, and continue the column below it by cycling the
+ * rows just above. Drawing only — collision sees the map untouched. */
+static uint8_t _window_floor[64];
 
-static void level_scan_column_floors(void) {
-	uint16_t histogram[256];
-	memset(histogram, 0, sizeof(histogram));
-	_column_floor_level = g_vars.level_num;
-	for (int x = 0; x < 256; ++x) {
-		_column_floor_row[x] = 0;
-		for (int y = g_vars.tilemap.h - 1; y >= 0; --y) {
-			const uint8_t t = g_res.leveldat[(y << 8) | x];
-			if (t != 0) {
-				_column_floor_row[x] = (uint8_t)y;
+static void level_scan_window_floors(uint16_t offset, int w, int h) {
+	for (int x = 0; x < w && x < 64; ++x) {
+		_window_floor[x] = 0xFF;
+		for (int y = h - 1; y >= 0; --y) {
+			if (level_get_tile(offset + (y << 8) + x) != 0) {
+				_window_floor[x] = (uint8_t)y;
 				break;
 			}
 		}
 	}
-	/* A pit in a cave has no tiles at all below it, so there is nothing to
-	 * continue. Those columns get the room's commonest ground tile, taken
-	 * from the lowest quarter of the map. */
-	const int from = g_vars.tilemap.h - (g_vars.tilemap.h / 4) - 1;
-	for (int y = (from < 0) ? 0 : from; y < g_vars.tilemap.h; ++y) {
-		for (int x = 0; x < 256; ++x) {
-			const uint8_t t = g_res.leveldat[(y << 8) | x];
-			if (t != 0) {
-				++histogram[t];
-			}
-		}
-	}
-	_room_ground_tile = 0;
-	uint16_t best = 0;
-	for (int i = 1; i < 256; ++i) {
-		if (histogram[i] > best) {
-			best = histogram[i];
-			_room_ground_tile = (uint8_t)i;
-		}
-	}
-	_room_content_bottom = 0;
-	for (int x = 0; x < 256; ++x) {
-		if (g_res.leveldat[(_column_floor_row[x] << 8) | x] != 0 &&
-		    _column_floor_row[x] > _room_content_bottom) {
-			_room_content_bottom = _column_floor_row[x];
-		}
-	}
 }
 
-static int level_room_content_bottom(void) {
-	if (_column_floor_level != g_vars.level_num) {
-		level_scan_column_floors();
+static uint8_t level_get_tile_filled(uint16_t offset, int x, int y) {
+	const uint8_t t = level_get_tile(offset + (y << 8) + x);
+	if (t != 0 || x >= 64) {
+		return t;
 	}
-	return _room_content_bottom;
-}
-
-static uint8_t level_get_tile_extended(uint16_t offset) {
-	const int x = offset & 255;
-	const int y = offset >> 8;
-	if (y < g_vars.tilemap.h) {
-		const uint8_t t = g_res.leveldat[(y << 8) | x];
-		if (t != 0) {
-			return t;
-		}
+	const int floor = _window_floor[x];
+	if (floor == 0xFF || y <= floor) {
+		return 0;               /* nothing below to continue, or real air */
 	}
-	if (_column_floor_level != g_vars.level_num) {
-		level_scan_column_floors();
-	}
-	const int floor_row = _column_floor_row[x];
-	if (g_res.leveldat[(floor_row << 8) | x] == 0) {
-		return _room_ground_tile;   /* the column is empty top to bottom */
-	}
-	if (y <= floor_row) {
-		return 0;              /* real air inside the room */
-	}
-	/* Below the column's floor, cycle its last few rows rather than repeating
-	 * one tile: a single repeated tile draws a hard line across the picture
-	 * wherever neighbouring columns end at different heights. */
-	const int band = (floor_row + 1 < FILL_BAND) ? (floor_row + 1) : FILL_BAND;
-	const int src = floor_row - ((y - floor_row - 1) % band);
-	return g_res.leveldat[(src << 8) | x];
+	const int band = (floor + 1 < FILL_BAND) ? (floor + 1) : FILL_BAND;
+	const int src = floor - ((y - floor - 1) % band);
+	return level_get_tile(offset + (src << 8) + x);
 }
 
 static void level_set_tile(uint16_t offset, uint8_t tile_num) {
@@ -432,14 +384,14 @@ static void level_update_tilemap() {
 		tilemap_w = 320 / 16;
 		tilemap_h = (200 - PANEL_H) / 16;
 	}
+	level_scan_window_floors(offset, tilemap_w, tilemap_h);
 	for (int y = 0; y < tilemap_h; ++y) {
 		for (int x = 0; x < tilemap_w; ++x) {
-			const uint8_t tile_num = level_get_tile_extended(offset + x);
+			const uint8_t tile_num = level_get_tile_filled(offset, x, y);
 			g_vars.tile_attr2_flags |= g_res.level.tile_attributes2[tile_num];
 			const uint8_t num = g_vars.level_animated_tiles_current_tbl[tile_num];
 			level_draw_tile(num, x, y);
 		}
-		offset += 256;
 	}
 }
 
@@ -540,19 +492,7 @@ static void level_adjust_x_scroll() {
 }
 
 static bool level_adjust_vscroll_down(int dl) {
-	/* Stop the camera at the lowest row the room actually draws, not at the
-	 * map's nominal height. A screen taller than the original's would
-	 * otherwise descend into the empty rows a room keeps below its floor and
-	 * show them as a black band; stopping earlier spends the extra height on
-	 * what is above instead, which in a cave is more rock. */
-	int bottom = level_room_content_bottom() + 1;
-	if (bottom > g_vars.tilemap.h) {
-		bottom = g_vars.tilemap.h;
-	}
-	int end_y = bottom - (TILEMAP_SCREEN_H / 16);
-	if (end_y < 0) {
-		end_y = 0;
-	}
+	const int end_y = g_vars.tilemap.h - (TILEMAP_SCREEN_H / 16);
 	if (g_vars.tilemap.y >= end_y) {
 		return false;
 	}
@@ -3162,8 +3102,8 @@ static void level_draw_front_tiles() {
 		return;
 	}
 	uint16_t offset = (g_vars.tilemap.y << 8) | g_vars.tilemap.x;
-	for (int y = 0; y < (TILEMAP_SCREEN_H / 16) + 1; ++y) {
-		for (int x = 0; x < (TILEMAP_SCREEN_W / 16) + 1; ++x) {
+	for (int y = 0; y < ((TILEMAP_SCREEN_H + 15) / 16) + 1; ++y) {
+		for (int x = 0; x < ((TILEMAP_SCREEN_W + 15) / 16) + 1; ++x) {
 			const uint8_t tile_num = level_get_tile(offset + x);
 			if (g_res.level.tile_attributes2[tile_num] & 0x40) {
 				level_draw_front_tile(tile_num, x, y);
