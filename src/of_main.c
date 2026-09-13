@@ -16,13 +16,12 @@
 
 struct options_t g_options;
 
-/* 320x288 is the Pocket's 1600x1440 panel at an exact 5x, so the picture fills
- * it with square pixels and no bars. The game was drawn for 200 rows; the
- * engine handles a taller screen by showing more of the level, the same way
- * its PSP profile runs at 480x272. The fixed 320x200 artwork on the title and
- * menu screens is centred, so those keep their bands. */
+/* The game's own resolution. A taller screen fills the Pocket's panel exactly
+ * at 5x, but it also shows what the rooms were never drawn to show: empty
+ * space below a cave, level edges, and gate targets the camera cannot reach.
+ * The picture stays as the game composed it; the panel letterboxes it. */
 #define SCREEN_W 320
-#define SCREEN_H 288
+#define SCREEN_H 200
 
 /* The game's sixteen data files travel as one ISO in slot 4, mounted here.
  * The engine then opens them with plain fopen, knowing nothing about it. */

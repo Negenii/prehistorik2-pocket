@@ -82,42 +82,6 @@ uint8_t level_get_tile(uint16_t offset) {
  * tile of each column is found once per room and cached. Collision still reads
  * the room as it really is, so nothing about play changes.
  */
-#define FILL_BAND 4        /* how many rows above the floor the fill cycles */
-
-/* Rooms are areas of one big grid, not separate maps, so "the bottom of the
- * room" cannot be read from the level data: the same column usually carries
- * another room far below. What the frame shows is the only honest guide, so
- * the fill works from the drawn window: for each column, find the lowest tile
- * the window actually holds, and continue the column below it by cycling the
- * rows just above. Drawing only — collision sees the map untouched. */
-static uint8_t _window_floor[64];
-
-static void level_scan_window_floors(uint16_t offset, int w, int h) {
-	for (int x = 0; x < w && x < 64; ++x) {
-		_window_floor[x] = 0xFF;
-		for (int y = h - 1; y >= 0; --y) {
-			if (level_get_tile(offset + (y << 8) + x) != 0) {
-				_window_floor[x] = (uint8_t)y;
-				break;
-			}
-		}
-	}
-}
-
-static uint8_t level_get_tile_filled(uint16_t offset, int x, int y) {
-	const uint8_t t = level_get_tile(offset + (y << 8) + x);
-	if (t != 0 || x >= 64) {
-		return t;
-	}
-	const int floor = _window_floor[x];
-	if (floor == 0xFF || y <= floor) {
-		return 0;               /* nothing below to continue, or real air */
-	}
-	const int band = (floor + 1 < FILL_BAND) ? (floor + 1) : FILL_BAND;
-	const int src = floor - ((y - floor - 1) % band);
-	return level_get_tile(offset + (src << 8) + x);
-}
-
 static void level_set_tile(uint16_t offset, uint8_t tile_num) {
 	if (level_check_tilemap_offset(offset)) {
 		g_res.leveldat[offset] = tile_num;
@@ -384,10 +348,9 @@ static void level_update_tilemap() {
 		tilemap_w = 320 / 16;
 		tilemap_h = (200 - PANEL_H) / 16;
 	}
-	level_scan_window_floors(offset, tilemap_w, tilemap_h);
 	for (int y = 0; y < tilemap_h; ++y) {
 		for (int x = 0; x < tilemap_w; ++x) {
-			const uint8_t tile_num = level_get_tile_filled(offset, x, y);
+			const uint8_t tile_num = level_get_tile(offset + (y << 8) + x);
 			g_vars.tile_attr2_flags |= g_res.level.tile_attributes2[tile_num];
 			const uint8_t num = g_vars.level_animated_tiles_current_tbl[tile_num];
 			level_draw_tile(num, x, y);
