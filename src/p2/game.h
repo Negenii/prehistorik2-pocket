@@ -145,6 +145,7 @@ struct vars_t {
 	uint8_t player_lifes;
 	int8_t player_energy;
 	uint8_t player_death_flag;
+	bool game_over_flag;   /* set when the game ends, so a restart starts clean */
 	bool player_flying_flag;
 	uint8_t player_flying_counter;
 	uint8_t player_flying_anim_index;

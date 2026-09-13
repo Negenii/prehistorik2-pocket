@@ -93,8 +93,16 @@ void video_draw_panel_number(int offset, int num) {
 
 void video_draw_number(int offset, int num) {
 	const uint8_t *fnt = g_res.allfonts + 0x1C70;
-	const int y = (offset * 8) / 320;
-	const int x = (offset * 8) % 320;
+	int y = (offset * 8) / 320;
+	int x = (offset * 8) % 320;
+	/* The tally's letters and its % sign go through the sprite path, which
+	 * centres them on a screen larger than 320x200. These digits are blitted
+	 * straight into the buffer, so they need the same shift or they land far
+	 * above the line they belong to. */
+	if (_spr_pos_flags) {
+		x += _offset_x_center;
+		y += _offset_y_center;
+	}
 	decode_planar(fnt + num * 88, g_res.vga + y * GAME_SCREEN_W + x, GAME_SCREEN_W, 16, 11, 0);
 }
 

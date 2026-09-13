@@ -10,7 +10,10 @@ static const bool _score_8_digits = true; /* maximum score 99.999.999 */
 
 static const bool _demo_inputs = false;
 
-static const bool _expert = true;
+/* The engine hard-coded expert. The original asks the player, so the choice
+ * now comes from the difficulty screen. */
+extern bool g_mode_expert;
+#define _expert g_mode_expert
 
 static const bool _redraw_panel = true;
 
@@ -68,6 +71,99 @@ uint8_t level_get_tile(uint16_t offset) {
 		return g_res.leveldat[offset];
 	}
 	return 0;
+}
+
+/* Rooms are drawn for a 176-row view. A taller screen sees past what the room
+ * holds — below its last row, and below the last drawn tile of a column inside
+ * it — and those read as empty, which is the black band under the cave floor.
+ *
+ * For DRAWING only, a column continues downwards with whatever it ended with:
+ * more cave under the cave, more ground under the ground. The lowest non-empty
+ * tile of each column is found once per room and cached. Collision still reads
+ * the room as it really is, so nothing about play changes.
+ */
+#define FILL_BAND 4        /* how many of the room's last rows the fill cycles */
+
+static uint8_t _column_floor_row[256];
+static uint8_t _room_ground_tile;      /* what a column with nothing in it gets */
+static int _room_content_bottom;       /* the lowest row of the room that holds anything */
+static int _column_floor_level = -1;
+
+static void level_scan_column_floors(void) {
+	uint16_t histogram[256];
+	memset(histogram, 0, sizeof(histogram));
+	_column_floor_level = g_vars.level_num;
+	for (int x = 0; x < 256; ++x) {
+		_column_floor_row[x] = 0;
+		for (int y = g_vars.tilemap.h - 1; y >= 0; --y) {
+			const uint8_t t = g_res.leveldat[(y << 8) | x];
+			if (t != 0) {
+				_column_floor_row[x] = (uint8_t)y;
+				break;
+			}
+		}
+	}
+	/* A pit in a cave has no tiles at all below it, so there is nothing to
+	 * continue. Those columns get the room's commonest ground tile, taken
+	 * from the lowest quarter of the map. */
+	const int from = g_vars.tilemap.h - (g_vars.tilemap.h / 4) - 1;
+	for (int y = (from < 0) ? 0 : from; y < g_vars.tilemap.h; ++y) {
+		for (int x = 0; x < 256; ++x) {
+			const uint8_t t = g_res.leveldat[(y << 8) | x];
+			if (t != 0) {
+				++histogram[t];
+			}
+		}
+	}
+	_room_ground_tile = 0;
+	uint16_t best = 0;
+	for (int i = 1; i < 256; ++i) {
+		if (histogram[i] > best) {
+			best = histogram[i];
+			_room_ground_tile = (uint8_t)i;
+		}
+	}
+	_room_content_bottom = 0;
+	for (int x = 0; x < 256; ++x) {
+		if (g_res.leveldat[(_column_floor_row[x] << 8) | x] != 0 &&
+		    _column_floor_row[x] > _room_content_bottom) {
+			_room_content_bottom = _column_floor_row[x];
+		}
+	}
+}
+
+static int level_room_content_bottom(void) {
+	if (_column_floor_level != g_vars.level_num) {
+		level_scan_column_floors();
+	}
+	return _room_content_bottom;
+}
+
+static uint8_t level_get_tile_extended(uint16_t offset) {
+	const int x = offset & 255;
+	const int y = offset >> 8;
+	if (y < g_vars.tilemap.h) {
+		const uint8_t t = g_res.leveldat[(y << 8) | x];
+		if (t != 0) {
+			return t;
+		}
+	}
+	if (_column_floor_level != g_vars.level_num) {
+		level_scan_column_floors();
+	}
+	const int floor_row = _column_floor_row[x];
+	if (g_res.leveldat[(floor_row << 8) | x] == 0) {
+		return _room_ground_tile;   /* the column is empty top to bottom */
+	}
+	if (y <= floor_row) {
+		return 0;              /* real air inside the room */
+	}
+	/* Below the column's floor, cycle its last few rows rather than repeating
+	 * one tile: a single repeated tile draws a hard line across the picture
+	 * wherever neighbouring columns end at different heights. */
+	const int band = (floor_row + 1 < FILL_BAND) ? (floor_row + 1) : FILL_BAND;
+	const int src = floor_row - ((y - floor_row - 1) % band);
+	return g_res.leveldat[(src << 8) | x];
 }
 
 static void level_set_tile(uint16_t offset, uint8_t tile_num) {
@@ -326,8 +422,11 @@ static void level_update_tilemap() {
 	video_copy_background();
 	g_vars.tile_attr2_flags = 0;
 	uint16_t offset = (g_vars.tilemap.y << 8) | g_vars.tilemap.x;
-	int tilemap_w = (TILEMAP_SCREEN_W / 16) + 1;
-	int tilemap_h = (TILEMAP_SCREEN_H / 16) + 1;
+	int tilemap_w = ((TILEMAP_SCREEN_W + 15) / 16) + 1;
+	/* One row beyond the screen covers the scroll offset, but only if the
+	 * division rounds up: a playfield that is not a whole number of tiles high
+	 * otherwise leaves a strip at the bottom undrawn while scrolling. */
+	int tilemap_h = ((TILEMAP_SCREEN_H + 15) / 16) + 1;
 	if (g_vars.level_num == 9) { /* minotaur boss expects original screen resolution */
 		offset = 0;
 		tilemap_w = 320 / 16;
@@ -335,7 +434,7 @@ static void level_update_tilemap() {
 	}
 	for (int y = 0; y < tilemap_h; ++y) {
 		for (int x = 0; x < tilemap_w; ++x) {
-			const uint8_t tile_num = level_get_tile(offset + x);
+			const uint8_t tile_num = level_get_tile_extended(offset + x);
 			g_vars.tile_attr2_flags |= g_res.level.tile_attributes2[tile_num];
 			const uint8_t num = g_vars.level_animated_tiles_current_tbl[tile_num];
 			level_draw_tile(num, x, y);
@@ -441,7 +540,19 @@ static void level_adjust_x_scroll() {
 }
 
 static bool level_adjust_vscroll_down(int dl) {
-	const int end_y = g_vars.tilemap.h - (TILEMAP_SCREEN_H / 16);
+	/* Stop the camera at the lowest row the room actually draws, not at the
+	 * map's nominal height. A screen taller than the original's would
+	 * otherwise descend into the empty rows a room keeps below its floor and
+	 * show them as a black band; stopping earlier spends the extra height on
+	 * what is above instead, which in a cave is more rock. */
+	int bottom = level_room_content_bottom() + 1;
+	if (bottom > g_vars.tilemap.h) {
+		bottom = g_vars.tilemap.h;
+	}
+	int end_y = bottom - (TILEMAP_SCREEN_H / 16);
+	if (end_y < 0) {
+		end_y = 0;
+	}
 	if (g_vars.tilemap.y >= end_y) {
 		return false;
 	}
@@ -2766,7 +2877,10 @@ static void level_update_player_collision() {
 				++g_vars.level_items_total_count;
 				level_add_object75_score(obj, score_spr_lut[index] + 74);
 				if (obj->data.t.ref) {
-					++g_vars.level_complete_bonuses_count;
+					/* Picking one up counts towards what was COLLECTED. The
+					 * engine incremented the level's total here instead, which
+					 * left the tally reading 0% however much you gathered. */
+					++g_vars.level_current_bonuses_count;
 				}
 			}
 		} else if (num <= 74) {
@@ -2941,20 +3055,34 @@ static void level_update_gates() {
 			const uint16_t dst_pos = gate->dst_pos;
 			g_vars.objects_tbl[1].x_pos = (dst_pos & 255) << 4;
 			g_vars.objects_tbl[1].y_pos = (dst_pos >>  8) << 4;
+			/* These loops walk the camera to the gate's target. Scrolling
+			 * stops at a limit that depends on the screen height, so on a
+			 * screen taller than the original's the camera can run out of
+			 * room before reaching a target meant for a 176-row view, and the
+			 * loop spins forever — the hang when leaving the cave. Stop as
+			 * soon as a step changes nothing. */
 			const uint8_t tilemap_y = gate->tilemap_pos >> 8;
 			while (g_vars.tilemap.y != tilemap_y) {
+				const uint8_t before = g_vars.tilemap.y;
 				if (g_vars.tilemap.y > tilemap_y) {
 					level_adjust_vscroll_up(16);
 				} else {
 					level_adjust_vscroll_down(16);
 				}
+				if (g_vars.tilemap.y == before) {
+					break;
+				}
 			}
 			const uint8_t tilemap_x = gate->tilemap_pos & 255;
 			while (g_vars.tilemap.x != tilemap_x) {
+				const uint8_t before = g_vars.tilemap.x;
 				if (g_vars.tilemap.x > tilemap_x) {
 					level_adjust_hscroll_left();
 				} else {
 					level_adjust_hscroll_right();
+				}
+				if (g_vars.tilemap.x == before) {
+					break;
 				}
 			}
 			g_res.level.tilemap_w = tmp;
@@ -3109,6 +3237,7 @@ static bool level_update_objects_anim() {
 		level_player_death_animation();
 	} else if (g_vars.player_death_flag == 0xFF) {
 		do_theend_screen();
+		g_vars.game_over_flag = true;
 		return false;
 	} else {
 		return true;
@@ -3123,6 +3252,11 @@ static bool level_update_objects_anim() {
 	g_vars.score = 0;
 	g_vars.score_extra_life = 0;
 	level_clear_items_spr_num_tbl();
+	/* The game is over. Without saying so, the level loop compares the level
+	 * it just played against the reset one, sees a difference and starts
+	 * playing again — keeping the club, the lives and the bonus letters the
+	 * lost game had earned. */
+	g_vars.game_over_flag = true;
 	return false;
 }
 
@@ -3472,11 +3606,14 @@ static void level_completed_bonuses_animation_draw_score() {
 		return;
 	}
 	video_draw_string2(0x410, "LEVEL COMPLETED");
-	int percentage = 100;
+	/* The original: percent = (collected & 0xff) * 100 / total, and zero when
+	 * there is nothing to collect. The mask is its own quirk, kept so a level
+	 * with more than 255 pickups reads the same as it does there. */
+	int percentage = 0;
 	const int total = g_vars.level_complete_secrets_count + g_vars.level_complete_bonuses_count;
 	if (total != 0) {
 		const int current = g_vars.level_current_secrets_count + g_vars.level_current_bonuses_count;
-		percentage = (current * 100) / total;
+		percentage = ((current & 0xFF) * 100) / total;
 	}
 	for (int i = 0; i < 3; ++i) {
 		const int digit = percentage % 10;

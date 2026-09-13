@@ -1,7 +1,7 @@
 
 #include <stdarg.h>
 #include <sys/param.h>
-#include <sys/unistd.h>
+#include <unistd.h>  /* musl has no <sys/unistd.h> */
 #include "sys.h"
 #include "util.h"
 
