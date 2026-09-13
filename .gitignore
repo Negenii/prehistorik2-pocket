@@ -1,0 +1,14 @@
+*.o
+*.elf
+._*
+.DS_Store
+build/
+.obj/
+releases/
+__pycache__/
+
+# Game data never belongs here: the player brings their own files and we build
+# the image from them.
+*.iso
+*.SQZ
+*.TRK
