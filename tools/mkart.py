@@ -9,9 +9,11 @@ dist/sdk/Cores/ThinkElastic.openfpgaOS/icon.bin is 36x36x2 and
 dist/sdk/Platforms/_images/openfpgaos.bin is 521x165x2, both using only
 0xFF00 and 0x0000). Rows run top to bottom, pixels left to right.
 
-Everything drawn here is original: a blocky 5x7 font defined below, and our
-own rendition of the "image failed to load" motif (a frame with a torn
-corner and three shapes inside). No game artwork is used.
+What this script draws by itself is original: a blocky 5x7 font defined
+below, and our own rendition of the "image failed to load" motif. The banner
+that ships is art/banner-521x165.png, edited by hand and brought in with
+--import-banner-png: under the title it carries a row of the game's own
+sprites (the hero, a few bonus items, a bear) in four greys.
 
     python3 tools/mkart.py --preview     # ASCII preview, writes nothing
     python3 tools/mkart.py --write       # write both .bin files into dist/

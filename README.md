@@ -1,146 +1,83 @@
-# Prehistorik 2 Pocket
+# Prehistorik 2 for the Analogue Pocket
 
-Prehistorik 2, the 1993 DOS platformer by Titus, running natively on the
-Analogue Pocket through openfpgaOS. This is a port of the Prehistorik 2
-engine from [blues](https://github.com/cyxx/blues) by cyxx, built with the
-[openfpgaOS SDK](https://github.com/openfpgaOS/openfpgaSDK).
+Prehistorik 2, a DOS platformer from 1993, on the [Analogue Pocket](https://www.analogue.co/pocket). Built on the [blues](https://github.com/cyxx/blues) engine by cyxx and the [openfpgaOS SDK](https://github.com/openfpgaOS/openfpgaSDK).
 
-It runs at the game's own 320x200, plays the original tracker music, saves
-through the Pocket's Memories and sleeps when the Pocket does.
+Original 320x200 picture and tracker music. Memories and sleep supported.
+
+![The first level on the Pocket](docs/screenshot.png)
 
 ## What you need
 
-- An Analogue Pocket on firmware 2.2 or newer, with openFPGA enabled.
-- An SD card.
-- Your own copy of Prehistorik 2 for DOS. This core contains no game data.
-
-The folder with the game must hold its `.SQZ` and `.TRK` files. The
-packaging tools check for `SPRITES.SQZ`, `MOTIF.SQZ`, `ALLFONTS.SQZ`,
-`MAP.SQZ` and `LEVEL1.SQZ` and refuse to build if one is missing, so a
-wrong folder fails immediately rather than producing a broken image.
+- Analogue Pocket with firmware 2.2 or newer.
+- Your own copy of Prehistorik 2 for DOS. No game data in this core.
 
 ## Install
 
-1. Unzip the release ZIP to the root of your Pocket's SD card. It adds
-   `Cores/negenii.Prehistorik2/`, `Assets/prehistorik2/` and
-   `Platforms/prehistorik2.json`; merge with the folders already there.
-2. Turn your game files into `p2.iso`, as described in
-   [Building the image](#building-the-image) below.
-3. Copy `p2.iso` to `Assets/prehistorik2/common/` on the SD card, next to
-   `prehistorik2.elf`.
-4. Eject the card, boot the Pocket, and launch Prehistorik 2 from the
-   openFPGA menu.
+1. Unzip the release to the root of the SD card, merging with the folders already there.
+2. Pack your game files into `p2.iso`, see below.
+3. Copy `p2.iso` to `Assets/prehistorik2/common/` on the card.
+4. Start **Prehistorik 2** from the openFPGA menu.
 
-## Building the image
+## Packing the game files
 
-The Pocket loads one file per game, so the game's own files have to be
-packed into a single image first. Two tools do it, and both work entirely
-on your machine.
+The folder to pack: the one with the game's `.SQZ` and `.TRK` files.
 
-### In a browser
+In a browser: open `tools/p2-iso.html`, drop the folder on the page and download `p2.iso`. Works offline, nothing leaves your computer.
 
-Open `tools/p2-iso.html`. It is one self-contained file: no install, no
-server, and it works with the network switched off. Drop the game folder on
-the page, or pick it with the button. The page finds the game inside
-whatever you gave it, packs the 51 data files, reads the image back to
-check it, and offers `p2.iso` for download.
+In a terminal:
 
-It does its work in your browser and sends nothing anywhere, which you can
-check in the source.
-
-### In a terminal
-
-```
-tools/mkp2.sh <folder-with-your-prehistorik2-files> p2.iso
+```sh
+tools/mkp2.sh <game-folder> p2.iso
 ```
 
-It uses `xorriso`, `mkisofs` or `hdiutil`, whichever it finds.
+Needs `xorriso`, `mkisofs` or `hdiutil`, any of them.
 
-Whichever you use, the image is built from your own files and is not
-something you should redistribute.
+Please don't share the image, it's your copy of the game.
 
 ## Controls
 
-| Pocket button | Action |
+| Button | Action |
 |---|---|
 | D-Pad | Move |
-| A | Club / confirm |
+| A | Club |
 | B | Jump |
-| Start | Start the game from the title menu |
-| Select | Pause in a level; the level-code screen in the title menu |
+| Start | Start the game |
+| Select | Pause. In the title menu: level codes |
+| L + R | In the title menu: an Easter egg |
 
-## Display
+More at the core settings menu: **Stretch to Full Height**, in case you're not keen on black bars.
 
-320x200, as the game drew it. The Pocket letterboxes the picture by
-default. "Stretch to Full Height" in the core's settings fills the panel
-from top to bottom instead.
+## Saves
 
-## Saves and sleep
+Memories and sleep at any moment of a level. Level codes from the original game still there: Select in the title menu to enter one.
 
-The DOS game saves nothing: it hands out a code after each level, and the
-code screen is still there. On top of that the core supports the Pocket's
-own save states, so Memories work, and so does putting the Pocket to sleep
-in the middle of a level.
+## Technical guts
 
-A save state made by one version of the core is meant to load in the next:
-the state stores pointers relative to fixed anchors and rejects itself if
-what they point at has changed.
+Engine: blues, with one more backend for openfpgaOS next to its SDL2 one. Music: the game's own tracker modules through libxmp.
 
-## Build from source
+Save states: the whole game state in one block, with pointers stored relative to fixed anchors. A state from one build expected to load in the next one.
 
-Needs Docker (the RISC-V toolchain runs in a container).
+Bitstream and `os.bin` in `runtime/`: prebuilt from my branch of openfpgaOS with save states, sleep and the stretch option. Not in upstream yet.
 
-```
+## Build
+
+Only if you want to build it yourself. Docker needed, the RISC-V toolchain lives in a container.
+
+```sh
 cd src/prehistorik2
-make            # build the core into build/pocket/prehistorik2/ (with p2.iso if it sits here)
-make copy       # copy to the Pocket SD card
-make package    # zip a release under releases/pocket/ (no game data)
+make            # build the core
+make copy       # copy to the SD card
+make package    # zip a release
 ```
 
-The bitstream and `os.bin` under `runtime/` are prebuilt from a branch of
-openfpgaOS with save states, sleep and the stretch option added. Those
-changes are not in upstream openfpgaOS yet.
+Package: `releases/pocket/prehistorik2-v0.1.0.zip`, no game data inside. SDK documentation: [docs/SDK-README.md](docs/SDK-README.md).
 
-See [docs/SDK-README.md](docs/SDK-README.md) for the SDK's own documentation.
+## Credits and license
 
-## About this repository
+Engine: [blues](https://github.com/cyxx/blues) by cyxx. No license in its repository, used here with credit in a non-commercial hobby port.
 
-This is a fork of the openfpgaOS SDK, which is how cores for that runtime
-are built: the SDK sits at the top level and the port lives in
-`src/prehistorik2/`.
+Music player: [libxmp](https://github.com/libxmp/libxmp), MIT. SDK and runtime: [openfpgaOS SDK](https://github.com/openfpgaOS/openfpgaSDK) by ThinkElastic, Apache-2.0, third-party terms in [NOTICE](NOTICE). Font on the image builder page: [Analogue OS font](https://github.com/AbFarid/analogue-os-font) by AbFarid, OFL-1.1.
 
-| Path | What it holds |
-|---|---|
-| `src/prehistorik2/p2/` | the game engine, from blues, with save states added |
-| `src/prehistorik2/of_*.c` | the openfpgaOS backend: video, input, audio |
-| `src/prehistorik2/xmp/` | libxmp, which plays the game's music |
-| `dist/prehistorik2/` | the core's static files: JSON, icon, platform art |
-| `tools/p2-iso.html` | builds `p2.iso` in a browser, by drag and drop |
-| `tools/mkp2.sh` | the same thing in a terminal |
+Prehistorik 2 is (c) 1993 Titus. Unofficial project, not affiliated with the rights holders.
 
-## Licence
-
-The engine comes from [blues](https://github.com/cyxx/blues), which carries
-no licence file and no licence headers. It is used here as it is published,
-with credit, in a non-commercial hobby port; if its author objects, this
-repository comes down.
-
-The rest is clearer. The openfpgaOS SDK parts of this tree are Apache-2.0,
-libxmp is MIT, the two image tools in `tools/` are GPL-2.0-or-later, and the
-typeface embedded in `tools/p2-iso.html` is under the SIL Open Font
-License 1.1. The prebuilt runtime under `runtime/` carries the third-party
-terms described in [NOTICE](NOTICE).
-
-## Credits
-
-- [blues](https://github.com/cyxx/blues) by Gregory Montoir (cyxx), the
-  reimplementation of the Titus engines this port stands on.
-- [libxmp](https://github.com/libxmp/libxmp) by Claudio Matsuoka and
-  contributors, MIT.
-- [openfpgaOS SDK](https://github.com/openfpgaOS/openfpgaSDK) by
-  ThinkElastic, Apache-2.0.
-- [Analogue OS font](https://github.com/AbFarid/analogue-os-font) by
-  AbFarid, OFL-1.1, used in the image builder page.
-- Prehistorik 2 is (c) 1993 Titus Interactive. This project is not
-  affiliated with or endorsed by the rights holders, ships no game data,
-  and uses the name only to say which game it plays.
+Image tools in `tools/`: GPL-2.0-or-later
