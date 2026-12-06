@@ -4,7 +4,11 @@ Prehistorik 2, a DOS platformer from 1993, on the [Analogue Pocket](https://www.
 
 Original 320x200 picture and tracker music. Memories and sleep supported.
 
-![The first level on the Pocket](docs/screenshot.png)
+![Title screen](docs/title.png)
+
+![The forest of the first level](docs/forest.png)
+
+![A cave](docs/cave.png)
 
 ## What you need
 
