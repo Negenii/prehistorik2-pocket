@@ -6,8 +6,8 @@
             "shortname": "Prehistorik2",
             "description": "Prehistorik 2 on openfpgaOS",
             "author": "negenii",
-            "url": "",
-            "version": "0.1.0",
+            "url": "https://github.com/negenii/prehistorik2-pocket",
+            "version": "1.0.0",
             "date_release": "2026-12-06"
         },
         "framework": {

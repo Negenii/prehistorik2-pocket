@@ -70,7 +70,7 @@ make copy       # copy to the SD card
 make package    # zip a release
 ```
 
-Package: `releases/pocket/prehistorik2-v0.1.0.zip`, no game data inside. SDK documentation: [docs/SDK-README.md](docs/SDK-README.md).
+Package: `releases/pocket/prehistorik2-v1.0.0.zip`, no game data inside. SDK documentation: [docs/SDK-README.md](docs/SDK-README.md).
 
 ## Credits and license
 
