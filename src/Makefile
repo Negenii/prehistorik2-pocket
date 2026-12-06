@@ -19,13 +19,21 @@ APP       = prehistorik2
 TARGET   ?= pocket
 # MiSTer network target for `make copy TARGET=mister` (override: MISTER_IP=...).
 MISTER_IP ?= mister.local
-SDK_DIR   = ../sdk
-ROOT      = $(realpath $(CURDIR)/../..)
-OBJ_DIR   = $(ROOT)/.obj/$(APP)
+# The SDK is a submodule at sdk/. Its packaging scripts take one root for
+# runtime/, build/ and releases/, so ROOT is the SDK checkout: the staged core
+# and the release ZIP land in sdk/build/ and sdk/releases/. GAME is this
+# repository; object files stay here.
+GAME      = $(realpath $(CURDIR)/..)
+ROOT      = $(GAME)/sdk
+SDK_DIR   = $(ROOT)/src/sdk
+OBJ_DIR   = $(GAME)/.obj/$(APP)
 BUILD_DIR = $(OBJ_DIR)
-DIST      = $(ROOT)/dist/$(APP)
+DIST      = $(GAME)/dist
 OUT       = $(ROOT)/build/$(TARGET)/$(APP)
 RUNTIME   = $(ROOT)/runtime
+# The container mounts the repository its wrapper sits in: ours, through the
+# links in tools/, so both the game and the SDK are inside.
+SDK_CONTAINER = $(GAME)/tools/sdk-container.sh
 
 SRCS     = util.c of_sys.c of_mixer.c of_main.c \
            p2/bosses.c p2/game.c p2/level.c p2/monsters.c p2/resource.c \

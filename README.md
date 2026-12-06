@@ -61,20 +61,19 @@ Engine: blues, with one more backend for openfpgaOS next to its SDL2 one. Music:
 
 Save states: the whole game state in one block, with pointers stored relative to fixed anchors. A state from one build expected to load in the next one.
 
-Bitstream and `os.bin` in `runtime/`: prebuilt from [my branch of openfpgaOS](https://github.com/Negenii/openfpgaCore/tree/native-savestate) with save states, sleep and the stretch option. Not in upstream yet.
+Only the game lives in this repository. The SDK with the prebuilt bitstream and `os.bin`: a submodule at `sdk/`, [my branch of the openfpgaOS SDK](https://github.com/Negenii/openfpgaSDK/tree/native-savestate). Sources of that bitstream and firmware: [my branch of openfpgaOS](https://github.com/Negenii/openfpgaCore/tree/native-savestate) with save states, sleep and the stretch option. Not in upstream yet.
 
 ## Build
 
 Only if you want to build it yourself. Docker needed, the RISC-V toolchain lives in a container.
 
 ```sh
-cd src/prehistorik2
-make            # build the core
-make copy       # copy to the SD card
-make package    # zip a release
+git clone --recursive https://github.com/Negenii/prehistorik2-pocket.git
+cd prehistorik2-pocket
+tools/sdk-container.sh -C src make
 ```
 
-Package: `releases/pocket/prehistorik2-v1.0.0.zip`, no game data inside. SDK documentation: [docs/SDK-README.md](docs/SDK-README.md).
+Core: `sdk/build/pocket/prehistorik2/`, ready to copy to the SD card. With `p2.iso` in `src/` it gets packed in as well.
 
 ## Credits and license
 

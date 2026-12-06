@@ -5,8 +5,8 @@
 
 Both files are raw greyscale bitmaps, two bytes per pixel, brightness in the
 upper byte and the lower byte zero (verified against the SDK's own art:
-dist/sdk/Cores/ThinkElastic.openfpgaOS/icon.bin is 36x36x2 and
-dist/sdk/Platforms/_images/openfpgaos.bin is 521x165x2, both using only
+sdk/dist/sdk/Cores/ThinkElastic.openfpgaOS/icon.bin is 36x36x2 and
+sdk/dist/sdk/Platforms/_images/openfpgaos.bin is 521x165x2, both using only
 0xFF00 and 0x0000). Rows run top to bottom, pixels left to right.
 
 What this script draws by itself is original: a blocky 5x7 font defined
@@ -306,8 +306,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--write", action="store_true", help="write the .bin files")
     ap.add_argument("--preview", action="store_true", help="print ASCII previews")
-    ap.add_argument("--core-dir", default="dist/prehistorik2/Cores/negenii.Prehistorik2")
-    ap.add_argument("--platform-image", default="dist/prehistorik2/Platforms/_images/prehistorik2.bin")
+    ap.add_argument("--core-dir", default="dist/Cores/negenii.Prehistorik2")
+    ap.add_argument("--platform-image", default="dist/Platforms/_images/prehistorik2.bin")
     ap.add_argument("--export-icon-png", metavar="PATH",
                     help="write the generated icon as an editable PNG")
     ap.add_argument("--export-banner-png", metavar="PATH",
