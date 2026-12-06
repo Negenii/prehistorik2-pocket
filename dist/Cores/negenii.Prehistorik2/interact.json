@@ -3,6 +3,26 @@
         "magic": "APF_VER_1",
         "variables": [
             {
+                "name": "Stretch to Full Height",
+                "id": 70,
+                "type": "list",
+                "enabled": true,
+                "persist": true,
+                "address": "0xF7000000",
+                "defaultval": 0,
+                "mask": "0xFF7FFFFF",
+                "options": [
+                    {
+                        "name": "Off",
+                        "value": "0x00000000"
+                    },
+                    {
+                        "name": "On",
+                        "value": "0x00800000"
+                    }
+                ]
+            },
+            {
                 "name": "Enable Analogizer",
                 "id": 20,
                 "type": "list",
