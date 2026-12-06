@@ -61,7 +61,7 @@ Engine: blues, with one more backend for openfpgaOS next to its SDL2 one. Music:
 
 Save states: the whole game state in one block, with pointers stored relative to fixed anchors. A state from one build expected to load in the next one.
 
-Bitstream and `os.bin` in `runtime/`: prebuilt from my branch of openfpgaOS with save states, sleep and the stretch option. Not in upstream yet.
+Bitstream and `os.bin` in `runtime/`: prebuilt from [my branch of openfpgaOS](https://github.com/Negenii/openfpgaCore/tree/native-savestate) with save states, sleep and the stretch option. Not in upstream yet.
 
 ## Build
 
