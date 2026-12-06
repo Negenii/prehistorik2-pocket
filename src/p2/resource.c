@@ -167,7 +167,11 @@ void load_leveldat(const uint8_t *p, struct level_t *level) {
 		case 6:
 			assert(len == 21);
 			m->type6.x_range = p[0xD];
-			m->type6.pos = 0;
+			m->type6.dx = p[0xE];
+			m->type6.dy = p[0xF];
+			m->type6.counter = p[0x10];
+			m->type6.x8 = READ_LE_UINT16(p + 0x11);
+			m->type6.y8 = READ_LE_UINT16(p + 0x13);
 			break;
 		case 7:
 			assert(len == 15);

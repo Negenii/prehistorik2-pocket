@@ -45,6 +45,11 @@ void sound_init() {
 	_music_num = -1;
 }
 
+/* the track that is playing, for a saved state; -1 if none */
+int sound_current_music() {
+	return _music_num;
+}
+
 void sound_fini() {
 }
 

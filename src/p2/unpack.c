@@ -6,6 +6,8 @@ struct unpack_eat_t {
 	uint8_t len;
 	uint16_t bits;
 	uint8_t *dst;
+	uint8_t *base;
+	int capacity;
 };
 
 static struct unpack_eat_t uneat;
@@ -39,11 +41,24 @@ static uint8_t get_bits(struct unpack_eat_t *u, int count) {
 	return val;
 }
 
+/* The size in the header is not always the size of the data: GLACE.TRK, the music of the ice
+ * levels, unpacks to 176 bytes more than it declares. Upstream wrote those past the end of
+ * its buffer and then stopped on an assertion, so the ice levels never started. */
+static void eat_put(struct unpack_eat_t *u, uint8_t value) {
+	const int pos = u->dst - u->base;
+	if (pos >= u->capacity) {
+		u->capacity += 4096;
+		u->base = (uint8_t *)realloc(u->base, u->capacity);
+		u->dst = u->base + pos;
+	}
+	*u->dst++ = value;
+}
+
 static void copy_reference(struct unpack_eat_t *u, int count, int offset_hi, int offset_lo) {
 	const int16_t offset = offset_hi * 256 + offset_lo;
 	for (int i = 0; i < count; ++i) {
-		const uint8_t value = u->dst[offset];
-		*u->dst++ = value;
+		const int pos = (u->dst - u->base) + offset;
+		eat_put(u, (pos >= 0) ? u->base[pos] : 0);
 	}
 }
 
@@ -64,12 +79,14 @@ static int unpack_eat(FILE *in, struct unpack_eat_t *u) {
 		return 0;
 	}
 	u->fp = in;
+	u->base = output_buffer;
+	u->capacity = output_size;
 	u->dst = output_buffer;
 	u->len = 16;
 	u->bits = fread_le16(u->fp);
 	while (1) {
 		while (next_bit(u)) {
-			*u->dst++ = fgetc(u->fp);
+			eat_put(u, fgetc(u->fp));
 		}
 		const int b = next_bit(u);
 		const int offset_lo = fgetc(u->fp);
@@ -103,9 +120,12 @@ static int unpack_eat(FILE *in, struct unpack_eat_t *u) {
 			}
 		}
 	}
-	assert((u->dst - output_buffer) == output_size);
-	u->dst = output_buffer;
-	return output_size;
+	const int unpacked_size = u->dst - u->base;
+	if (unpacked_size != output_size) {
+		print_warning("EAT file unpacks to %d bytes, header says %d", unpacked_size, output_size);
+	}
+	u->dst = u->base;
+	return unpacked_size;
 }
 
 struct unpack_sqz_t {

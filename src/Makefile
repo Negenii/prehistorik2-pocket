@@ -29,7 +29,7 @@ RUNTIME   = $(ROOT)/runtime
 
 SRCS     = util.c of_sys.c of_mixer.c of_main.c \
            p2/bosses.c p2/game.c p2/level.c p2/monsters.c p2/resource.c \
-           p2/screen.c p2/sound.c p2/staticres.c p2/unpack.c \
+           p2/savestate.c p2/screen.c p2/sound.c p2/staticres.c p2/unpack.c \
            xmp/src/control.c \
            xmp/src/dataio.c \
            xmp/src/effects.c \
@@ -91,6 +91,9 @@ all: $(OBJ_DIR)/app.elf release
 # adding a target = add platforms/<target>/image.sh.
 release: $(OBJ_DIR)/app.elf
 	@$(SDK_DIR)/platforms/$(TARGET)/image.sh "$(APP)" "$(OBJ_DIR)/app.elf" "$(ROOT)" "$(DIST)" $(MISTER_ASSETS)
+	@# The SDK's packaging adds its MIDI sound bank to every game. This one plays tracker
+	@# modules through libxmp and never opens it: 2.8 MB the player would copy for nothing.
+	@rm -f $(ROOT)/build/$(TARGET)/$(APP)/Assets/$(APP)/common/*.ofsf
 
 debug: all
 	@$(ROOT)/scripts/debug.sh $$(ls -d $(OUT)/Assets/*/common 2>/dev/null)/$(APP).elf

@@ -3,6 +3,7 @@
 #include <time.h>
 #include "game.h"
 #include "resource.h"
+#include "savestate.h"
 #include "sys.h"
 #include "util.h"
 
@@ -14,6 +15,7 @@ extern int g_fade_entries;
 
 void update_input() {
 	g_sys.process_events();
+	savestate_service_outside();   /* does nothing inside a level's normal steps, and with no request */
 
 	g_vars.input.key_left  = (g_sys.input.direction & INPUT_DIRECTION_LEFT) != 0  ? 0xFF : 0;
 	g_vars.input.key_right = (g_sys.input.direction & INPUT_DIRECTION_RIGHT) != 0 ? 0xFF : 0;
@@ -27,6 +29,7 @@ static void wait_input(int timeout) {
 	const uint32_t end = g_sys.get_timestamp() + timeout * 10;
 	while (g_sys.get_timestamp() < end) {
 		g_sys.process_events();
+		savestate_service_outside();
 		if (g_sys.input.quit || g_sys.input.space) {
 			break;
 		}
@@ -47,6 +50,7 @@ static void wait_press(void) {
 	bool pressed = false;
 	while (g_sys.get_timestamp() < end && !g_sys.input.quit) {
 		g_sys.process_events();
+		savestate_service_outside();
 		const bool down = g_sys.input.space || g_sys.input.jump;
 		if (down) {
 			pressed = true;                /* wait for the press... */
@@ -287,7 +291,7 @@ static int8_t mode_sine(int phase) {
 
 static int menu_glyph_index(uint8_t ch) {
 	if (ch == 0x20) {
-		return 0x2B;                       /* the space glyph */
+		return -1;                         /* glyph 0x2B, blank; it lies past the end of the file as unpacked */
 	}
 	if (ch >= '0' && ch <= '9') {
 		return ch - '0';
@@ -876,8 +880,14 @@ void do_theend_screen() {
 }
 
 uint32_t timer_get_counter() {
+#ifdef P2_TRACE
+	extern uint32_t trace_timer(void);   /* tests: the clock comes from the reference run */
+	return trace_timer();
+#endif
 	const uint32_t current = g_sys.get_timestamp();
-	return ((current - g_vars.starttime) * 1193182 / 0x4000) / 1000;
+	/* The counter the game reads here is the 18.2 Hz one (every fourth tick of its 72.8 Hz
+	 * timer), so the idle animation comes round four times less often than upstream had it. */
+	return (uint32_t)(((uint64_t)(current - g_vars.starttime) * 1193182 / 0x10000) / 1000);
 }
 
 void random_reset() {
@@ -917,8 +927,11 @@ static uint16_t rol16(uint16_t x, int c) {
 
 /* original code returns a machine specific value, based on BIOS and CPU */
 uint16_t random_get_number3(uint16_t x) {
+	/* The digits lying about a level spell its code, so this has to be the same arithmetic the
+	 * code screen checks against. Upstream used DOSBox's BIOS checksum here, which made the
+	 * level show a code the screen then refused. */
 	x ^= 0x55a3;
-	x *= 0xb297; /* to match dosbox */
+	x *= CODE_SEED;
 	return rol16(x, 3);
 }
 
@@ -926,17 +939,32 @@ static void game_run() {
 	video_init();
 	video_convert_tiles(g_res.uniondat, g_res.unionlen);
 	g_vars.level_num = g_options.start_level;
-	do_programmed_in_1992_screen();
-	if (!g_sys.input.space && !g_sys.input.quit) {
-		do_titus_screen();
-		play_music(3);
-		do_present_screen();
+	/* A saved state can arrive at any moment, from any screen's wait loop (update_input), and the
+	 * wait loop long-jumps back here. The screens, the menus and the map are skipped then and the
+	 * state's level is started directly, see savestate.c. Whatever the screen we left had on the
+	 * heap is lost. */
+	volatile int resume = 0;
+	if (setjmp(savestate_jmp) != 0) {
+		resume = 1;
+	}
+	savestate_jmp_armed = 1;
+	if (!resume) {
+		/* Waking from sleep, the state is already waiting when the game starts: take it now,
+		 * before the first screen is shown. This jumps back to the setjmp above. */
+		savestate_service_outside();
+		do_programmed_in_1992_screen();
+		if (!g_sys.input.space && !g_sys.input.quit) {
+			do_titus_screen();
+			play_music(3);
+			do_present_screen();
+		}
 	}
 	g_sys.render_set_sprites_clipping_rect(0, 0, TILEMAP_SCREEN_W, TILEMAP_SCREEN_H);
 	g_vars.random.e = 0x1234;
+	random_reset();   /* the original's generator starts from these values, they are its static data */
 	g_vars.starttime = g_sys.get_timestamp();
 	while (!g_sys.input.quit) {
-		if (1) {
+		if (!resume) {
 			g_vars.player_lifes = 2;
 			g_vars.player_bonus_letters_mask = 0;
 			g_vars.player_club_power = 20;
@@ -957,18 +985,38 @@ static void game_run() {
 		}
 		uint8_t level_num;
 		do {
-			level_num = g_vars.level_num;
-			/* The penguin levels are expert-only: a beginner who reaches them
-			 * gets the castle screen and goes back to the menu. The engine had
-			 * this disabled because it had no difficulty flag; now it does. */
-			if (g_vars.level_num >= 8 && g_vars.level_num < 10 && !g_mode_expert) {
-				do_castle_screen();
-				break;
+			if (resume) {
+				/* Back from an animation or a screen: the sprite offset of the game over screen
+				 * must not carry into the level. */
+				video_set_sprite_pos_flags(0);
+				g_sys.render_clear_sprites();
+				/* Black until the restored level draws itself: the screen we left would
+				 * otherwise sit there in the level's palette while it loads. */
+				video_clear();
+				g_sys.copy_bitmap(g_res.vga, GAME_SCREEN_W, GAME_SCREEN_H);
+				g_sys.update_screen();
+				savestate_begin_resume();
 			}
-			/* The map is shown before every level, not only the first. */
-			do_carte_screen();
+			level_num = g_vars.level_num;
+			if (!resume) {
+				/* The penguin levels are expert-only: a beginner who reaches them
+				 * gets the castle screen and goes back to the menu. The engine had
+				 * this disabled because it had no difficulty flag; now it does. */
+				if (g_vars.level_num >= 8 && g_vars.level_num < 10 && !g_mode_expert) {
+					do_castle_screen();
+					break;
+				}
+				/* The map is shown before every level, not only the first. */
+				do_carte_screen();
+			}
+			resume = 0;
 			do_level();
 			print_debug(DBG_GAME, "previous level %d current %d", level_num, g_vars.level_num);
+			if (savestate_load_pending()) {
+				/* a state for another level came in while this one was running */
+				resume = 1;
+				break;
+			}
 		} while (!g_res.dos_demo && !g_vars.game_over_flag &&
 		         g_vars.level_num != level_num);
 	}

@@ -90,7 +90,9 @@ struct level_monster_t {
 		} type5;
 		struct {
 			uint8_t x_range;
-			const uint8_t *pos;
+			int8_t dx, dy;      /* eighths of a pixel a step */
+			int8_t counter;     /* steps until it picks a new heading */
+			int16_t x8, y8;     /* position in eighths of a pixel */
 		} type6;
 		struct {
 			uint8_t unkD;

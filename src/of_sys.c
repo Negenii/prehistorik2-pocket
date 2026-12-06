@@ -11,6 +11,7 @@
 
 #include "sys.h"
 #include "util.h"
+#include "plat_savestate.h"
 
 #include "of_audio.h"
 #include "of_caps.h"
@@ -19,6 +20,11 @@
 #include "of_video.h"
 
 static void audio_pump(void);
+
+/* Set while the game is paused: nothing is mixed, the output ring runs dry and the music
+ * picks up where it stopped. */
+static int _audio_paused;
+
 
 /* The engine asks for a screen size at startup and never changes it. */
 static int _screen_w;
@@ -256,6 +262,7 @@ static void sys_copy_bitmap(const uint8_t *p, int w, int h) {
 
 #if OF_P2_DEBUG_HUD
 static uint32_t _frame_counter;
+static int _debug_stage;
 
 /* Steals palette entries 254 and 255. The game uses a full 256-colour
  * palette, so this costs two colours until the strip comes out again. */
@@ -310,6 +317,12 @@ static void draw_debug_hud(uint8_t *fb) {
 			memset(row, on ? white : black, 8);
 		}
 	}
+	/* Row five: how far the level's start-up got, one block a stage. */
+	for (int b = 0; b < _debug_stage; ++b) {
+		for (int y = 34; y < 46; ++y) {
+			memset(fb + y * _screen_w + b * 14, white, 12);
+		}
+	}
 	++_frame_counter;
 }
 #endif
@@ -329,6 +342,82 @@ static void present(void) {
 	of_video_flip();
 	audio_pump();
 }
+
+/* The pause picture: the frame that was just shown, at half brightness, with a boxed PAUSE in
+ * the middle. The two top palette entries are borrowed for the box while it is up; the game's
+ * own palette is untouched and comes back with plat_pause_hide. */
+static const uint8_t _pause_font[5][7] = {
+	{ 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 },   /* P */
+	{ 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 },   /* A */
+	{ 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E },   /* U */
+	{ 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E },   /* S */
+	{ 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F },   /* E */
+};
+
+void plat_pause_show(void) {
+	enum { INK = 255, PAPER = 254, BOX_W = 84, BOX_H = 30, SCALE = 2 };
+	_audio_paused = 1;
+	/* The frame the level just queued has to reach the screen first: a second flip issued
+	 * before that one lands does not replace it. */
+	of_video_wait_flip();
+	uint8_t *fb = of_video_surface();
+	if (fb) {
+		memcpy(fb, _screen, (size_t)_screen_w * _screen_h);
+		for (int i = 0; i < _queue_count; ++i) {
+			blit_sprite(fb, _screen_w, &_queue[i]);
+		}
+		const int bx = (_screen_w - BOX_W) / 2;
+		const int by = (_screen_h - BOX_H) / 2;
+		for (int y = 0; y < BOX_H; ++y) {
+			const bool edge_y = (y == 0 || y == BOX_H - 1);
+			uint8_t *row = fb + (by + y) * _screen_w + bx;
+			memset(row, edge_y ? INK : PAPER, BOX_W);
+			row[0] = INK;
+			row[BOX_W - 1] = INK;
+		}
+		const int tx = bx + (BOX_W - (5 * 6 - 1) * SCALE) / 2;
+		const int ty = by + (BOX_H - 7 * SCALE) / 2;
+		for (int c = 0; c < 5; ++c) {
+			for (int y = 0; y < 7 * SCALE; ++y) {
+				const uint8_t bits = _pause_font[c][y / SCALE];
+				uint8_t *row = fb + (ty + y) * _screen_w + tx + c * 6 * SCALE;
+				for (int x = 0; x < 5 * SCALE; ++x) {
+					if (bits & (0x10 >> (x / SCALE))) {
+						row[x] = INK;
+					}
+				}
+			}
+		}
+	}
+	for (int i = 0; i < 256; ++i) {
+		const uint8_t *c = _palette + i * 3;
+		_pal32[i] = ((uint32_t)(c[0] >> 1) << 16) | ((uint32_t)(c[1] >> 1) << 8) | (uint32_t)(c[2] >> 1);
+	}
+	_pal32[INK] = 0xFFFFFF;
+	_pal32[PAPER] = 0x000000;
+	of_video_palette_bulk(_pal32, 256);
+	of_video_flush();
+	of_video_flip();
+	of_video_wait_flip();
+}
+
+void plat_pause_hide(void) {
+	_audio_paused = 0;
+	apply_palette();
+}
+
+#if OF_P2_DEBUG_HUD
+/* Puts a frame on screen at full brightness with the stage counter on it, so a start-up that
+ * stops somewhere says where. */
+void of_debug_stage(int n) {
+	const int fade = _fade_step;
+	_debug_stage = n;
+	_fade_step = 256;
+	apply_palette();
+	present();
+	_fade_step = fade;
+}
+#endif
 
 /* A screen that wants a different resolution than the game's own can ask for
  * one, draw straight into the composed picture, and put it back afterwards.
@@ -443,7 +532,7 @@ static void audio_pump(void) {
 	static int16_t mono[AUDIO_CHUNK];
 	static int16_t stereo[AUDIO_CHUNK * 2];
 
-	if (!_audio_cb || _audio_locked) {
+	if (!_audio_cb || _audio_locked || _audio_paused) {
 		return;
 	}
 	for (int iter = 0; iter < 8; ++iter) {
@@ -553,6 +642,66 @@ static void sys_render_set_sprites_clipping_rect(int x, int y, int w, int h) {
 static void sys_print_log(FILE *fp, const char *s) {
 	fprintf(fp, "%s\n", s);
 }
+
+/* ---- save states ----
+ *
+ * The console asks for a state or hands one over; the engine answers from its own loops
+ * (p2/savestate.c). The SDK header is not in every SDK this builds against. Without it nothing is
+ * ever requested and the engine runs as before. */
+void plat_savestate_const_span(uintptr_t *lo, uintptr_t *hi) {
+	extern char _start[];        /* the first byte of the program */
+	extern char __bss_start[];   /* the end of its code and constants */
+	*lo = (uintptr_t)_start;
+	*hi = (uintptr_t)__bss_start;
+}
+
+#if defined(__has_include) && __has_include("of_savestate.h")
+#include "of_savestate.h"
+
+int plat_savestate_poll(void) {
+	return of_savestate_poll();
+}
+
+int plat_savestate_put(const uint8_t *buf, uint32_t len) {
+	return of_savestate_put(buf, len);
+}
+
+int plat_savestate_get(uint8_t *buf, uint32_t cap) {
+	return of_savestate_get(buf, cap);
+}
+
+void plat_savestate_done(int ok) {
+	of_savestate_done(ok);
+}
+
+void plat_savestate_init(uint32_t max_size) {
+	of_savestate_enable(max_size);
+}
+#else
+int plat_savestate_poll(void) {
+	return 0;
+}
+
+int plat_savestate_put(const uint8_t *buf, uint32_t len) {
+	(void)buf;
+	(void)len;
+	return -1;
+}
+
+int plat_savestate_get(uint8_t *buf, uint32_t cap) {
+	(void)buf;
+	(void)cap;
+	return -1;
+}
+
+void plat_savestate_done(int ok) {
+	(void)ok;
+}
+
+void plat_savestate_init(uint32_t max_size) {
+	(void)max_size;
+}
+#endif
 
 struct sys_t g_sys = {
 	.init = sys_init,

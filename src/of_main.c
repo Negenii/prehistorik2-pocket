@@ -10,6 +10,8 @@
 #include "mixer.h"
 #include "sys.h"
 #include "util.h"
+#include "plat_savestate.h"
+#include "p2/savestate.h"
 
 #include "of_file.h"
 #include "of_mount.h"
@@ -41,6 +43,10 @@ int main(int argc, char *argv[]) {
 	g_options.screen_w = SCREEN_W;
 	g_options.screen_h = SCREEN_H;
 	g_options.jump_button = true;
+	/* The camera of the DOS game: it waits until the player nears an edge and then recentres.
+	 * Upstream's default follows him smoothly, which changes what is on screen and with it
+	 * which monsters are awake. Everything checked against PRE2.EXE was checked with this on. */
+	g_options.dos_scrolling = true;
 
 	of_file_slot_register(DATA_SLOT, DATA_IMAGE);
 	if (of_iso_mount(DATA_IMAGE, DATA_PATH) != 0) {
@@ -49,6 +55,7 @@ int main(int argc, char *argv[]) {
 	}
 
 	g_sys.init();
+	plat_savestate_init(SAVESTATE_MAX_SIZE);
 	g_sys.set_screen_size(GAME_SCREEN_W, GAME_SCREEN_H, game->name, 1, 0, true);
 	game->res_init(DATA_PATH, GAME_SCREEN_W * GAME_SCREEN_H);
 	game->snd_init();

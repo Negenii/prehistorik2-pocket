@@ -5,6 +5,9 @@
 #include "resource.h"
 #include "util.h"
 
+/* A landmark for saved states: pointers into this file's tables are measured from it. */
+const uint8_t bosses_anchor[8] = { 'B', 1, 2, 3, 4, 5, 6, 7 };
+
 static void level_update_objects_boss_energy(int count) {
 	if (count > 8) {
 		count = 8;
@@ -14,7 +17,7 @@ static void level_update_objects_boss_energy(int count) {
 		for (int i = 0; i < count; ++i) {
 			struct object_t *obj = &g_vars.objects_tbl[108 + i];
 			obj->spr_num = 0x135;
-			obj->x_pos = 8 + i * 5;
+			obj->x_pos = 13 + i * 5;   /* 75CA loads the music number into the register that held 8 */
 			obj->y_pos = 170;
 		}
 	}
@@ -798,7 +801,9 @@ static void level_update_boss_minotaur() {
 		if (obj->spr_num == 0xFFFF) {
 			continue;
 		}
-		if (obj->x_pos >= 235 || obj->y_pos >= 80) {
+		/* 6B80: a box of 50 by 50 around the head. Upstream kept only the upper bounds, so an
+		 * axe anywhere to the left of the boss counted as a hit. */
+		if ((uint16_t)(obj->x_pos - 185) >= 50 || (uint16_t)(obj->y_pos - 30) >= 50) {
 			continue;
 		}
 		g_vars.boss_level9.seq = &boss_minotaur_seq_data[0x19];

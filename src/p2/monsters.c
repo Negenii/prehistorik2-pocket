@@ -5,6 +5,12 @@
 #include "resource.h"
 #include "util.h"
 
+/* A landmark for saved states: pointers into this file's tables are measured from it. */
+const uint8_t monsters_anchor[8] = { 'M', 1, 2, 3, 4, 5, 6, 7 };
+
+/* Byte 5 of an object is the high byte of spr_num: bit 0x20 there is the "on screen" flag
+ * 0x2000 and bit 0x40 the hit flash 0x4000. Upstream read both as a separate monster field
+ * that nothing ever set, so dead monsters vanished at once instead of falling off screen. */
 static void monster_reset(struct object_t *obj, struct level_monster_t *m) {
 	m->current_tick = 0;
 	obj->spr_num = 0xFFFF;
@@ -113,7 +119,7 @@ static void monster_func1_type0(struct object_t *obj) {
 		if (obj->y_pos - g_vars.objects_tbl[1].y_pos >= TILEMAP_SCREEN_H) {
 			monster_reset(obj, m);
 		} else {
-			m->flags = 8;
+			m->flags |= 8;   /* 7CDC ors it in; assigning dropped the "already out" bit and the same monster kept arriving */
 			obj->data.m.state = 1;
 		}
 	} else if (state == 1) {
@@ -175,7 +181,7 @@ static void monster_func1_type3(struct object_t *obj) {
 		monster_change_next_anim(obj);
 	} else if (state == 1) {
 		monster_add_orb(m, 0, obj->y_pos - m->y_pos);
-		const uint16_t pos = ((obj->y_pos >> 4) << 8) | (obj->x_pos >> 4);
+		const uint16_t pos = ((obj->y_pos >> 4) << 8) | ((obj->x_pos >> 4) & 0xFF);
 		const uint8_t tile_num = level_get_tile(pos);
 		if (g_res.level.tile_attributes1[tile_num] == 0) {
 			return;
@@ -196,8 +202,8 @@ static void monster_func1_type3(struct object_t *obj) {
 }
 
 static void monster_func1_type4(struct object_t *obj) {
-	monster_func1_helper(obj, obj->x_pos, obj->y_pos);
 	struct level_monster_t *m = obj->data.m.ref;
+	monster_func1_helper(obj, m->x_pos, m->y_pos);   /* the point it hangs from, not where it has swung to (7B13) */
 	const uint8_t state = obj->data.m.state;
 	if (state == 0) {
 		if (monster_next_tick(m)) {
@@ -262,57 +268,75 @@ static void monster_func1_type5(struct object_t *obj) {
 	}
 }
 
+/* 791D. A flying thing that wanders towards the player on headings drawn at random and darts
+ * away when the club is swung near it. Upstream had it follow a fixed table of offsets
+ * instead, with no random numbers at all. */
 static void monster_func1_type6(struct object_t *obj) {
-	static const uint8_t data[] = {
-		0x40, 0x28, 0x50, 0x26, 0x10, 0x30, 0x20, 0x36, 0x10, 0x3C,
-		0x08, 0x32, 0xF8, 0x32, 0xF0, 0x30, 0xE0, 0x28, 0xF0, 0xFF
-	};
 	monster_func1_helper(obj, obj->x_pos, obj->y_pos);
 	struct level_monster_t *m = obj->data.m.ref;
-	const int x_vel = (obj->x_pos <= g_vars.objects_tbl[1].x_pos) ? 1 : -1;
-	obj->data.m.x_velocity = x_vel;
 	const uint8_t state = obj->data.m.state;
 	if (state == 0) {
-		const int dx = abs(g_vars.objects_tbl[1].x_pos - obj->x_pos) >> 4;
+		obj->data.m.x_velocity = (obj->x_pos <= g_vars.objects_tbl[1].x_pos) ? 1 : -1;
+		const uint8_t dx = abs(g_vars.objects_tbl[1].x_pos - obj->x_pos) >> 4;
 		if (m->type6.x_range < dx) {
 			return;
 		}
 		obj->data.m.state = 1;
-		m->type6.pos = data;
+		m->type6.counter = 24;
+		m->type6.dx = 0;
+		m->type6.dy = 0;
+		m->type6.x8 = obj->x_pos << 3;
+		m->type6.y8 = obj->y_pos << 3;
 	} else if (state == 1) {
-		const uint8_t *p = m->type6.pos;
-		bool flag = false;
-		int d = 3;
-		int x = g_vars.objects_tbl[1].x_pos + (int8_t)p[0] - obj->x_pos;
-		if (x <= 0) {
-			x = -x;
-			d = -d;
-		}
-		if (x >= 3) {
-			obj->x_pos += d;
-			flag = true;
-		}
-		int y = (int8_t)p[1];
-		if (g_vars.player_anim_0x40_flag != 0) {
-			y += 5;
-		}
-		y = g_vars.objects_tbl[1].y_pos - y - obj->y_pos;
-		d = 3;
-		if (y <= 0) {
-			y = -y;
-			d = -d;
-		}
-		if (y >= 3) {
-			obj->y_pos += d;
-			flag = true;
-		}
-		if (flag) {
-			if (p[2] == 0xFF) {
-				m->type6.pos = data;
+		obj->data.m.x_velocity = (obj->x_pos <= g_vars.objects_tbl[1].x_pos) ? 1 : -1;
+		const int16_t x_diff = g_vars.objects_tbl[1].x_pos - obj->x_pos;
+		const uint16_t ax = abs(x_diff);
+		const uint16_t ay = abs((int16_t)(g_vars.objects_tbl[1].y_pos - obj->y_pos));
+		const uint32_t dist2 = (uint32_t)ax * ax + (uint32_t)ay * ay;
+		if (dist2 < 10000 && g_vars.player_anim_0x40_flag != 0) {
+			int8_t al = (dist2 < 3600) ? 104 : 64;
+			if (ay < 48) {
+				if (x_diff > 0) {
+					al = -al;
+				}
+				m->type6.dx = al;
 			} else {
-				m->type6.pos = p + 2;
+				m->type6.dy = -64;
+			}
+		} else {
+			--m->type6.counter;
+			if (m->type6.counter < 0) {
+				m->type6.counter = (random_get_number2() & 15) + 3;
+				int8_t x_vel = random_get_number() & 15;
+				if (g_vars.objects_tbl[1].x_pos < obj->x_pos) {
+					x_vel = -x_vel;
+				}
+				int8_t y_vel = random_get_number() & 15;
+				if (g_vars.objects_tbl[1].y_pos < obj->y_pos + 50) {
+					y_vel = -y_vel;
+				}
+				int8_t dx = random_get_number2() & 31;
+				if (x_vel < 0) {
+					dx = -dx;
+				}
+				m->type6.dx = dx;
+				int dy = 2;
+				if (x_vel != 0) {
+					dy = ((abs(y_vel) << 3) / abs(x_vel)) & 0xFF;
+				}
+				if (dy >= 32) {
+					dy = 32;
+				}
+				if (y_vel < 0) {
+					dy = -dy;
+				}
+				m->type6.dy = dy;
 			}
 		}
+		m->type6.x8 += m->type6.dx;
+		m->type6.y8 += m->type6.dy;
+		obj->x_pos = m->type6.x8 >> 3;
+		obj->y_pos = m->type6.y8 >> 3;
 	} else if (state == 0xFF) {
 		monster_update_y_velocity(obj, m);
 	}
@@ -477,7 +501,7 @@ static void monster_func1_type10(struct object_t *obj) {
 		}
 		monster_reset(obj, m);
 	} else if (state == 0xFF) {
-		if ((m->flags & 1) != 0 && ((obj->data.m.flags & 0x20) != 0 || g_vars.objects_tbl[1].y_pos >= obj->y_pos)) {
+		if ((m->flags & 1) != 0 && ((obj->spr_num & 0x2000) != 0 || g_vars.objects_tbl[1].y_pos >= obj->y_pos)) {
 			if (obj->data.m.y_velocity < 240) {
 				obj->data.m.y_velocity += 15;
 			}
@@ -508,7 +532,7 @@ static void monster_func1_type11(struct object_t *obj) {
 			obj->data.m.y_velocity += 8;
 		}
 	} else if (state == 0xFF) {
-		if ((obj->data.m.flags & 0x20) != 0 || g_vars.objects_tbl[1].y_pos >= obj->y_pos) {
+		if ((obj->spr_num & 0x2000) != 0 || g_vars.objects_tbl[1].y_pos >= obj->y_pos) {
 			if (obj->data.m.y_velocity < 240) {
 				obj->data.m.y_velocity += 15;
 			}
@@ -529,7 +553,7 @@ static void monster_func1_type12(struct object_t *obj) {
 		obj->data.m.x_velocity = x_vel << 4;
 		obj->data.m.state = 1;
 	} else if (state == 1) {
-		if (obj->data.m.flags & 0x20) {
+		if (obj->spr_num & 0x2000) { /* still on screen */
 			m->current_tick = 0;
 		} else {
 			++m->current_tick;
@@ -620,11 +644,13 @@ static bool monster_init_object(struct level_monster_t *m) {
 
 static bool monster_is_visible(int x_pos, int y_pos) {
 	const int dx = (x_pos >> 4) - g_vars.tilemap.x;
-	if (dx < -2 || dx > (TILEMAP_SCREEN_W + 2)) {
+	/* in tiles, as at 8053: upstream compared tiles against the screen size in pixels, which
+	 * woke monsters half a level away */
+	if (dx < -2 || dx > (TILEMAP_SCREEN_W / 16 + 2)) {
 		return false;
 	}
 	const int dy = (y_pos >> 4) - g_vars.tilemap.y;
-	if (dy < -2 || dy > (TILEMAP_SCREEN_H + 2)) {
+	if (dy < -2 || dy > (TILEMAP_SCREEN_H / 16 + 2)) {
 		return false;
 	}
 	return true;
@@ -770,11 +796,14 @@ static bool monster_func2_type10(struct level_monster_t *m) {
 	static const int16_t dist_tbl[] = { 120, 100, -90, 110, -120, 40, 80, 60 };
 	obj->x_pos = g_vars.objects_tbl[1].x_pos + dist_tbl[g_vars.monster.type10_dist & 7];
 	++g_vars.monster.type10_dist;
-	obj->data.m.x_velocity = 0;
+	/* 7E3D: -1 when it appears to the player's right. -1 means "no sideways speed" to the
+	 * mover and "facing left" to the sprite, so it starts out looking at the player. */
+	obj->data.m.x_velocity = (g_vars.objects_tbl[1].x_pos < obj->x_pos) ? -1 : 0;
 	uint8_t bh = (g_vars.objects_tbl[1].y_pos >> 4) + 4;
 	uint8_t bl = (obj->x_pos >> 4);
 	uint16_t pos = (bh << 8) | bl;
-	for (int i = 0; i < 10 && pos >= 0x300; ++i, pos -= 0x100) {
+	/* ten rows upwards; the first is tried whatever its row, as at 7E6C..7E99 */
+	for (int i = 0; i < 10 && (i == 0 || (int16_t)pos >= 0x300); ++i, pos -= 0x100) {
 		if (pos < (g_vars.tilemap.h << 8)) {
 			const uint8_t tile_num0 = level_get_tile(pos);
 			if (g_res.level.tile_attributes1[tile_num0] == 0) {
@@ -820,7 +849,7 @@ static bool monster_func2_type12(struct level_monster_t *m) {
 	if (dx >= TILEMAP_SCREEN_W * 2) {
 		return false;
 	}
-	if (dx <= TILEMAP_SCREEN_W) {
+	if (dx < TILEMAP_SCREEN_W) {   /* 7D65: at exactly one screen away the height no longer matters */
 		const int dy = g_vars.objects_tbl[1].y_pos - m->y_pos;
 		if (dy >= 360 || dy <= 180) {
 			return false;

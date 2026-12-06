@@ -1,10 +1,16 @@
 
 /* level main loop */
 
+#include "../plat_savestate.h"
 #include "game.h"
+#include "mixer.h"
 #include "resource.h"
+#include "savestate.h"
 #include "sys.h"
 #include "util.h"
+
+/* A landmark for saved states: pointers into this file's tables are measured from it. */
+const uint8_t level_anchor[8] = { 'L', 1, 2, 3, 4, 5, 6, 7 };
 
 static const bool _score_8_digits = true; /* maximum score 99.999.999 */
 
@@ -88,6 +94,32 @@ static void level_set_tile(uint16_t offset, uint8_t tile_num) {
 	}
 }
 
+/* [6BB9] in the original: "an animated tile may be on screen". The tile animation clock only
+ * runs while it is set, so the frame the water or lava shows depends on exactly when it is
+ * raised and dropped. Raised when a scroll brings in a row or column holding such a tile
+ * (34A8, 352D) and when a tile on screen is replaced (65A3, 8C02); recomputed from the 20 by
+ * 11 tiles on screen each time the clock ticks (368F). */
+static uint8_t animated_tiles_flag;
+static uint8_t tile_has_colour0[256];   /* [4DF4] != 0: the tile lets the background through */
+
+static void level_animated_flag_scan(uint16_t offset, int count, int step) {
+	for (int i = 0; i < count; ++i) {
+		if (level_check_tilemap_offset(offset)) {
+			animated_tiles_flag |= g_vars.animated_tile_flag_tbl[g_res.leveldat[offset]];
+		}
+		offset += step;
+	}
+}
+
+/* 6544: a tile was replaced; if it is one of the 20 by 12 on screen it gets redrawn */
+static void level_tile_replaced(uint16_t offset) {
+	const uint8_t dx = (offset & 0xFF) - (uint8_t)g_vars.tilemap.x;
+	const uint8_t dy = (offset >> 8) - (uint8_t)g_vars.tilemap.y;
+	if (dx < 20 && dy < 12) {
+		animated_tiles_flag = 1;
+	}
+}
+
 static void load_level_data_init_animated_tiles() {
 	for (int i = 0; i < 256; ++i) {
 		if ((g_res.level.tile_attributes2[i] & 0x80) == 0) { /* not animated */
@@ -117,6 +149,10 @@ static void load_level_data_init_animated_tiles() {
 		}
 	}
 	g_vars.level_animated_tiles_current_tbl = g_vars.tile_tbl1;
+	animated_tiles_flag = 0;   /* 42F2: set if the level has any animated tile at all */
+	for (int i = 0; i < 256; ++i) {
+		animated_tiles_flag |= g_vars.animated_tile_flag_tbl[i];
+	}
 }
 
 static void load_level_data_init_transparent_tiles() {
@@ -131,6 +167,14 @@ static void load_level_data_init_transparent_tiles() {
 		for (int j = 0; j < 128; ++j) {
 			mask_opaque &= tiledat[j];
 			mask_transparent |= tiledat[j];
+		}
+		/* the tiles are two pixels a byte by now; 4241 asks the card which pixels are colour 0 */
+		bool colour0 = false;
+		for (int j = 0; j < 128; ++j) {
+			colour0 |= (tiledat[j] & 0xF0) == 0 || (tiledat[j] & 0x0F) == 0;
+		}
+		if (i < 256) {
+			tile_has_colour0[i] = colour0;
 		}
 		if (mask_transparent == 0) {
 		} else if (mask_opaque == 0xFF) {
@@ -323,10 +367,26 @@ static void level_draw_tile(int tile_num, int x, int y) {
 	video_draw_tile(tiledat, x * 16 - g_vars.tilemap.scroll_dx, y * 16 - g_vars.tilemap.scroll_dy);
 }
 
+static void level_update_animated_tiles();
+static void level_draw_tilemap();
+
 static void level_update_tilemap() {
+	level_update_animated_tiles();
+	level_draw_tilemap();
+}
+
+/* 3649 */
+static void level_update_animated_tiles() {
+	if (animated_tiles_flag == 0) {
+		return;
+	}
 	const uint8_t mask = (g_vars.snow.value >= 20) ? 1 : 3;
 	++g_vars.level_animated_tiles_counter;
 	if ((g_vars.level_animated_tiles_counter & mask) == 0) {
+		animated_tiles_flag = 0;
+		for (int y = 0; y < 11; ++y) {
+			level_animated_flag_scan(((g_vars.tilemap.y + y) << 8) | g_vars.tilemap.x, 20, 1);
+		}
 		if (g_vars.level_animated_tiles_current_tbl == g_vars.tile_tbl1) {
 			g_vars.level_animated_tiles_current_tbl = g_vars.tile_tbl2;
 		} else if (g_vars.level_animated_tiles_current_tbl == g_vars.tile_tbl2) {
@@ -335,6 +395,10 @@ static void level_update_tilemap() {
 			g_vars.level_animated_tiles_current_tbl = g_vars.tile_tbl1;
 		}
 	}
+}
+
+/* 3582 */
+static void level_draw_tilemap() {
 	video_copy_background();
 	g_vars.tile_attr2_flags = 0;
 	uint16_t offset = (g_vars.tilemap.y << 8) | g_vars.tilemap.x;
@@ -363,6 +427,7 @@ static bool level_adjust_hscroll_left() {
 		return true;
 	}
 	--g_vars.tilemap.x;
+	level_animated_flag_scan((g_vars.tilemap.y << 8) | g_vars.tilemap.x, 12, 0x100);   /* the column that comes in (3456) */
 	return false;
 }
 
@@ -381,6 +446,7 @@ static bool level_adjust_hscroll_right() {
 		return true;
 	}
 	++g_vars.tilemap.x;
+	level_animated_flag_scan(((g_vars.tilemap.y << 8) | g_vars.tilemap.x) + 19, 12, 0x100);
 	return false;
 }
 
@@ -454,6 +520,154 @@ static void level_adjust_x_scroll() {
 	}
 }
 
+/* The step of the vertical scroll comes from a 132-entry table indexed by how far the player
+ * is from where the camera wants him. The original does not check the index: further away
+ * than the table is long, or on the wrong side of the target, it reads whatever the data
+ * segment holds around the table (78C2), and the camera moves by that. Upstream left the
+ * camera where it was. These are the bytes from 7500 to 7CFF; entry 0 of the table is at
+ * VSCROLL_TABLE_BASE. */
+#define VSCROLL_TABLE_BASE (0x78C2 - 0x7500)
+static const uint8_t vscroll_memory[] = {
+	0x18,0x17,0x20,0x17,0x18,0x18,0x20,0x18,0x20,0x18,0x20,0x17,0x20,0x1B,0x20,0x1B,
+	0x20,0x18,0x18,0x18,0x20,0x14,0x30,0x1C,0x40,0x1C,0x30,0x1F,0x30,0x26,0x28,0x22,
+	0x20,0x1A,0x30,0x17,0x00,0x00,0x14,0x00,0x10,0x00,0x0C,0x00,0x10,0xFE,0x10,0x00,
+	0x10,0x00,0x0F,0x00,0x10,0x00,0x0F,0x00,0x0F,0x00,0x0C,0x00,0x10,0x00,0x14,0x00,
+	0x18,0x00,0x10,0x00,0x10,0x00,0x0C,0x00,0x14,0x00,0x14,0x00,0x14,0x00,0x10,0x00,
+	0x0C,0x00,0x10,0x00,0x0C,0x00,0x0C,0x00,0x14,0x00,0x10,0x00,0x10,0x00,0x10,0x00,
+	0x14,0x00,0x14,0x00,0x14,0x00,0x14,0x00,0x18,0x00,0x10,0x00,0x0C,0x00,0x10,0x00,
+	0x10,0x00,0x0C,0x00,0x0E,0x00,0x09,0x00,0x0E,0x00,0x0F,0xFE,0x09,0x00,0x0A,0x00,
+	0x0C,0x00,0x10,0x00,0x0C,0x00,0x10,0x00,0x10,0x00,0x0C,0x00,0x10,0x00,0x10,0x00,
+	0x04,0x00,0x04,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x0C,0x00,0x0C,0x00,
+	0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x0C,0x00,0x0C,0x00,0x11,0x09,0x0E,0x06,
+	0x07,0x0F,0x08,0x00,0x08,0x00,0x08,0xFD,0x08,0x00,0x0B,0x00,0x0C,0x00,0x0C,0x00,
+	0x0C,0x00,0x0C,0x00,0x0C,0x00,0x0B,0x00,0x0C,0x00,0x0C,0x00,0x0C,0x00,0x0C,0x00,
+	0x0C,0x00,0x14,0x00,0x17,0x00,0x16,0x00,0x17,0x00,0x1B,0x00,0x0E,0x0E,0x07,0x00,
+	0x07,0x00,0x07,0x00,0x07,0x00,0x07,0x00,0x06,0x00,0x0F,0x00,0x0B,0x00,0x0B,0x00,
+	0x0B,0x00,0x06,0x00,0x0B,0x00,0x0B,0x00,0x0B,0x00,0x0B,0x00,0x0B,0x00,0x0B,0x00,
+	0x0B,0x00,0x19,0x00,0x16,0x00,0x16,0x00,0x13,0x00,0x10,0x00,0x13,0x00,0x11,0x00,
+	0x14,0x00,0x18,0x00,0x18,0x00,0x18,0x00,0x0C,0x00,0x0C,0x00,0x09,0x00,0x09,0x00,
+	0x0F,0x00,0x0C,0x00,0x0C,0x03,0x0C,0x00,0x08,0x00,0x0C,0x00,0x08,0x00,0x08,0x00,
+	0x0C,0x00,0x0C,0x00,0x08,0x00,0x0C,0x00,0x0C,0x00,0x08,0x00,0x08,0x00,0x08,0x00,
+	0x08,0x00,0x0C,0x00,0x0C,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,
+	0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x0C,0x00,0x0C,0x00,0x08,0x00,0x08,0x00,
+	0x08,0x00,0x08,0x00,0x0C,0x00,0x0C,0x00,0x0C,0x00,0x0C,0x00,0x0C,0x00,0x0C,0x00,
+	0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x0C,0x00,0x08,0x00,0x0C,0x00,0x0C,0x00,
+	0x0C,0x00,0x0C,0x00,0x08,0x00,0x0C,0x00,0x08,0x00,0x04,0x00,0x08,0x00,0x08,0x00,
+	0x08,0x00,0x08,0x00,0x08,0x00,0x0C,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,
+	0x10,0x00,0x0C,0x00,0x0C,0x00,0x08,0x00,0x0C,0x00,0x08,0x00,0x08,0x00,0x04,0x00,
+	0x08,0x00,0x08,0x00,0x0C,0x00,0x0C,0x00,0x0C,0x00,0x08,0x00,0x08,0x00,0x08,0x00,
+	0x08,0x00,0x0C,0x00,0x10,0x00,0x10,0x00,0x08,0x00,0x08,0x00,0x0C,0x00,0x0C,0x00,
+	0x0C,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x0C,0x00,
+	0x0C,0x00,0x08,0x00,0x0C,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x10,0x00,0x14,0x00,
+	0x14,0x00,0x14,0x00,0x10,0x00,0x10,0x00,0x08,0x00,0x08,0x00,0x0C,0x00,0x10,0x00,
+	0x10,0x00,0x0C,0x00,0x14,0x00,0x18,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,
+	0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,
+	0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,
+	0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x04,0x00,
+	0x08,0x00,0x04,0x00,0x04,0x00,0x04,0x00,0x08,0x00,0x18,0x00,0x1C,0x00,0x18,0x00,
+	0x10,0x00,0x22,0x00,0x13,0x00,0x0D,0x01,0x19,0x00,0x1C,0x00,0x08,0x00,0x08,0x00,
+	0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,
+	0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x10,0x00,0x04,0x00,
+	0x08,0x00,0x08,0x00,0x08,0x00,0x20,0x00,0x10,0x00,0x04,0x00,0x18,0x00,0x07,0x01,
+	0x04,0x00,0x08,0x00,0x08,0x00,0x0C,0x00,0x10,0x00,0x0C,0x00,0x10,0x00,0x18,0x00,
+	0x10,0x00,0x10,0x00,0x0C,0x00,0x10,0x00,0x10,0x00,0x10,0x00,0x10,0x00,0x08,0x00,
+	0x08,0x00,0x08,0x00,0x08,0x00,0x0C,0x00,0x0C,0x00,0x10,0x00,0x11,0x00,0x0C,0x00,
+	0x0C,0xFF,0x10,0x00,0x14,0x00,0x14,0x03,0x0C,0x00,0x0F,0x00,0x0C,0x00,0x08,0x00,
+	0x08,0x00,0x04,0x00,0x08,0x00,0x08,0x00,0x0C,0x00,0x08,0x00,0x0C,0x00,0x0C,0x00,
+	0x14,0x00,0x10,0x00,0x10,0x00,0x14,0x00,0x14,0x00,0x14,0x00,0x0C,0x00,0x0F,0x00,
+	0x0D,0x00,0x10,0x00,0x02,0x00,0x01,0x00,0xFF,0x00,0xFF,0x00,0x10,0x00,0x10,0xFE,
+	0x0C,0x00,0x04,0x00,0x0C,0x00,0x10,0x00,0x10,0x00,0x0C,0x00,0x0C,0x00,0x0C,0x00,
+	0x10,0x00,0x0C,0x00,0x14,0x00,0x10,0x00,0x10,0x00,0x08,0x00,0x0C,0x00,0x0C,0x00,
+	0x0C,0x00,0x18,0x00,0x18,0x00,0x18,0x00,0x18,0x00,0x10,0x00,0x10,0x00,0x14,0x00,
+	0x18,0x00,0x1B,0x01,0x20,0x00,0x1E,0x00,0x20,0x00,0x21,0x00,0x18,0x00,0x18,0x00,
+	0x15,0x00,0x18,0x00,0x20,0x00,0x1C,0x00,0x14,0x00,0x20,0x00,0x20,0x00,0x1C,0x00,
+	0x10,0x00,0x10,0x00,0x10,0x00,0x10,0x00,0x18,0x00,0x18,0x00,0x1C,0x00,0x14,0x00,
+	0x14,0x00,0x1C,0x00,0x10,0x00,0x10,0x00,0x10,0x00,0x1C,0x00,0x20,0x00,0x20,0xEC,
+	0x28,0xFB,0x20,0xF8,0x14,0x00,0x10,0x00,0x10,0x00,0x10,0x00,0x18,0x00,0x28,0x00,
+	0x14,0x00,0x14,0x00,0x14,0x00,0x1C,0xFD,0x1C,0xFF,0x1C,0xFE,0x14,0x00,0x14,0x00,
+	0x10,0x00,0x34,0x00,0x08,0x00,0x0C,0x00,0x0C,0x00,0x0C,0x00,0x10,0x00,0x0C,0x00,
+	0x10,0x00,0x10,0x00,0x10,0x00,0x10,0x00,0x10,0x00,0x10,0x00,0x0C,0x00,0x10,0x00,
+	0x19,0x00,0x20,0x01,0x18,0x02,0x18,0x00,0x14,0x00,0x10,0x00,0x17,0x00,0x00,0x00,
+	0xC2,0x78,0x01,0x01,0x01,0x01,0x01,0x01,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,
+	0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x03,0x03,0x03,0x03,0x03,0x03,
+	0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,
+	0x03,0x03,0x03,0x03,0x03,0x04,0x04,0x04,0x04,0x04,0x04,0x04,0x04,0x04,0x04,0x04,
+	0x04,0x04,0x05,0x05,0x05,0x05,0x05,0x05,0x05,0x05,0x05,0x06,0x06,0x06,0x06,0x06,
+	0x06,0x06,0x07,0x07,0x07,0x07,0x07,0x07,0x08,0x08,0x08,0x09,0x09,0x09,0x0A,0x0A,
+	0x0B,0x0B,0x0C,0x0D,0x0E,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,
+	0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,
+	0x10,0x10,0x10,0x10,0x10,0x10,0x01,0x01,0x01,0x01,0x02,0x02,0x02,0x02,0x03,0x03,
+	0x04,0x04,0x05,0x06,0x07,0x08,0x09,0x09,0x09,0x09,0x0A,0x0A,0x0A,0x0A,0x0A,0x0A,
+	0x0A,0x0B,0x0B,0x0B,0x0B,0x0B,0x0B,0x0B,0x0B,0x0B,0x0C,0x0C,0x0C,0x0C,0x0C,0x0C,
+	0x0C,0x0C,0x0C,0x0C,0x0C,0x0C,0x0C,0x0D,0x0D,0x0D,0x0D,0x0D,0x0D,0x0D,0x0D,0x0D,
+	0x0D,0x0D,0x0D,0x0D,0x0D,0x0D,0x0D,0x0D,0x0E,0x0E,0x0E,0x0E,0x0E,0x0E,0x0E,0x0E,
+	0x0E,0x0E,0x0E,0x0E,0x0E,0x0E,0x0E,0x0E,0x0E,0x0E,0x0E,0x0E,0x0E,0x0E,0x0E,0x0E,
+	0x0F,0x0F,0x0F,0x0F,0x0F,0x0F,0x0F,0x0F,0x0F,0x0F,0x10,0x10,0x10,0x10,0x10,0x10,
+	0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,
+	0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0xBF,0xFF,0xCD,0xFF,0xDD,0xFF,
+	0xEC,0xFF,0xF6,0xFF,0xFB,0xFF,0xFE,0xFF,0xFF,0xFF,0x00,0x00,0x10,0x00,0x60,0x00,
+	0x80,0x00,0xB0,0x00,0x00,0x01,0x00,0x02,0x79,0x62,0x7E,0x62,0x22,0x00,0x3A,0x00,
+	0x0B,0x00,0x10,0x00,0x23,0x00,0x3B,0x00,0x07,0x00,0x19,0x00,0x24,0x00,0x3C,0x00,
+	0xE9,0xFF,0x02,0x00,0x25,0x00,0x3D,0x00,0x0B,0x00,0x03,0x00,0x26,0x00,0x3E,0x00,
+	0x08,0x00,0x15,0x00,0x0E,0x00,0x3F,0x00,0xEE,0xFF,0x1B,0x00,0x0F,0x00,0x40,0x00,
+	0x08,0x00,0x12,0x00,0x10,0x00,0x41,0x00,0xF7,0xFF,0xF6,0xFF,0xAA,0x55,0x22,0x00,
+	0xEB,0x00,0x0F,0x00,0x1F,0x00,0x23,0x00,0xEC,0x00,0xFA,0xFF,0x0F,0x00,0x24,0x00,
+	0xF0,0x00,0xE6,0xFF,0xF6,0xFF,0x25,0x00,0xEE,0x00,0x14,0x00,0x00,0x00,0x26,0x00,
+	0xEC,0x00,0xFA,0xFF,0x0F,0x00,0x0E,0x00,0xEF,0x00,0xE7,0xFF,0x14,0x00,0x0F,0x00,
+	0xEB,0x00,0x0E,0x00,0x1F,0x00,0x10,0x00,0xED,0x00,0xEE,0xFF,0xEB,0xFF,0xAA,0x55,
+	0x22,0x00,0x43,0x00,0x08,0x00,0x27,0x00,0x23,0x00,0x43,0x00,0x02,0x00,0x1E,0x00,
+	0x24,0x00,0x44,0x00,0xF4,0xFF,0x0D,0x00,0x25,0x00,0x44,0x00,0x02,0x00,0x1E,0x00,
+	0x0E,0x00,0x44,0x00,0x00,0x00,0x20,0x00,0x0F,0x00,0x43,0x00,0x08,0x00,0x25,0x00,
+	0x10,0x00,0x44,0x00,0xFA,0xFF,0x03,0x00,0xAA,0x55,0xD0,0x00,0xC0,0xFF,0x43,0x00,
+	0x44,0x00,0x45,0x00,0x5B,0x00,0xF8,0xFF,0x22,0x00,0x12,0x01,0x08,0x00,0x13,0x00,
+	0x23,0x00,0x13,0x01,0x02,0x00,0x0A,0x00,0x24,0x00,0x14,0x01,0xF4,0xFF,0xFD,0xFF,
+	0x25,0x00,0x15,0x01,0x02,0x00,0x0A,0x00,0x0E,0x00,0x14,0x01,0x00,0x00,0x0C,0x00,
+	0x0F,0x00,0x12,0x01,0x08,0x00,0x11,0x00,0x10,0x00,0x12,0x01,0xFA,0xFF,0xEF,0xFF,
+	0xAA,0x55,0xD0,0x00,0xE0,0xFF,0x12,0x01,0x13,0x01,0x14,0x01,0x15,0x01,0xF8,0xFF,
+	0xEC,0x79,0x02,0x19,0x00,0x2E,0x7A,0x06,0x1E,0x00,0x70,0x7A,0x06,0x14,0x01,0xB8,
+	0x7A,0x0C,0x1E,0x03,0x00,0x19,0x03,0x7C,0x00,0x7B,0x00,0x7A,0x00,0x79,0x00,0x7D,
+	0x00,0x7E,0x00,0x7F,0x00,0x27,0x00,0x77,0x00,0xFE,0xEF,0x28,0x00,0x77,0x00,0x00,
+	0xF0,0x29,0x00,0x77,0x00,0x00,0xEF,0x2A,0x00,0x77,0x00,0x01,0xF0,0x2B,0x00,0x77,
+	0x00,0x00,0xF1,0x2C,0x00,0x77,0x00,0xFE,0xF1,0x2D,0x00,0x77,0x00,0x01,0xF2,0x2E,
+	0x00,0x77,0x00,0xFF,0xF5,0x2F,0x00,0x77,0x00,0x02,0xF0,0x30,0x00,0x79,0x00,0xFA,
+	0xE7,0x31,0x00,0x79,0x00,0xF7,0xE1,0x32,0x00,0x79,0x00,0xF5,0xDF,0x33,0x00,0x79,
+	0x00,0xF3,0xE1,0x34,0x00,0x79,0x00,0xF3,0xE1,0x00,0x00,0x00,0x03,0x05,0x07,0x02,
+	0x06,0x00,0x00,0x01,0x03,0x04,0x07,0x02,0x06,0x01,0x00,0x01,0x03,0x04,0x07,0x02,
+	0x06,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x09,0x00,0xFE,0xFF,0x2F,
+	0x00,0xFE,0xFF,0x00,0x00,0x00,0x00,0x01,0x00,0x01,0x00,0x02,0x00,0x02,0x00,0x03,
+	0x00,0x03,0x00,0x04,0x00,0x04,0x00,0x05,0x00,0x05,0x00,0xE8,0xFF,0x27,0x00,0x27,
+	0x00,0x28,0x00,0x28,0x00,0x29,0x00,0x29,0x00,0x2A,0x00,0x2A,0x00,0x2B,0x00,0x2B,
+	0x00,0x2C,0x00,0x2C,0x00,0xE8,0xFF,0x0B,0x00,0x0B,0x00,0x0B,0x00,0x0B,0x00,0x0C,
+	0x00,0xFE,0xFF,0x22,0x00,0x22,0x00,0x23,0x00,0x23,0x00,0x24,0x00,0x24,0x00,0x24,
+	0x40,0xF2,0xFF,0x15,0x00,0x15,0x00,0x15,0x00,0x15,0x00,0x16,0x00,0x16,0x00,0x16,
+	0x00,0x16,0x00,0x17,0x00,0x17,0x00,0x17,0x00,0x17,0x00,0x18,0x00,0x18,0x00,0x18,
+	0x00,0x18,0x00,0x13,0x00,0x13,0x00,0x13,0x00,0x13,0x00,0x14,0x00,0x14,0x00,0x14,
+	0x00,0x14,0x00,0xD0,0xFF,0x12,0x00,0x12,0x00,0x12,0x00,0x12,0x00,0x12,0x00,0x11,
+	0x00,0x11,0x00,0x11,0x00,0x11,0x00,0x11,0x00,0xEC,0xFF,0x25,0x00,0x25,0x00,0x25,
+	0x00,0x26,0x00,0x26,0x00,0x26,0x00,0x0E,0x00,0x0E,0x00,0x0E,0x40,0xEE,0xFF,0x0F,
+	0x00,0x0F,0x00,0x0F,0x00,0x23,0x00,0x23,0x00,0x23,0x00,0x10,0x00,0x10,0x00,0x10,
+	0x40,0xEE,0xFF,0x21,0x00,0xFE,0xFF,0x19,0x00,0x19,0x00,0x1A,0x00,0x1A,0x00,0x1B,
+	0x00,0x1B,0x00,0x1C,0x00,0x1C,0x00,0xF8,0xFF,0x06,0x00,0x06,0x00,0x06,0x00,0x07,
+	0x00,0x07,0x00,0x07,0x00,0x06,0x00,0x06,0x00,0x06,0x00,0x06,0x00,0x07,0x00,0x07,
+	0x00,0x07,0x00,0x07,0x00,0x06,0x00,0x06,0x00,0x06,0x00,0x06,0x00,0x06,0x00,0x07,
+	0x00,0x07,0x00,0x07,0x00,0x07,0x00,0x07,0x00,0xEC,0xFF,0x09,0x00,0x09,0x00,0x09,
+	0x00,0x09,0x00,0x0A,0x00,0x0A,0x00,0x0A,0x00,0x0A,0x00,0x09,0x00,0x09,0x00,0x09,
+	0x00,0x09,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0x08,0x00,0xE0,0xFF,0x1D,0x00,0x1D,
+	0x00,0x1D,0x00,0x1F,0x00,0x1F,0x00,0x1F,0x00,0xF4,0xFF,0x9B,0x7B,0xA3,0x7B,0xD7,
+	0x7B,0xE3,0x7B,0xF3,0x7B,0x25,0x7C,0x3B,0x7C,0x4F,0x7C,0x63,0x7C,0x00,0x00,0x00,
+	0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x79,0x7C,0xAB,0x7C,0x67,
+};
+
+static bool vscroll_step(int index, int *dl) {
+	index += VSCROLL_TABLE_BASE;
+	if (index < 0 || index >= (int)sizeof(vscroll_memory)) {
+		print_debug(DBG_GAME, "Invalid scroll delta %d", index - VSCROLL_TABLE_BASE);
+		return false;
+	}
+	*dl = vscroll_memory[index];
+	return true;
+}
+
 static bool level_adjust_vscroll_down(int dl) {
 	const int end_y = g_vars.tilemap.h - (TILEMAP_SCREEN_H / 16);
 	if (g_vars.tilemap.y >= end_y) {
@@ -461,7 +675,7 @@ static bool level_adjust_vscroll_down(int dl) {
 	}
 	++g_vars.tilemap.redraw_flag1;
 	g_vars.tilemap.scroll_dy += dl;
-	if (g_vars.tilemap.scroll_dy < 16) {
+	if ((uint8_t)g_vars.tilemap.scroll_dy < 16) {   /* 33AD compares it as an unsigned byte */
 		return true;
 	}
 	g_vars.tilemap.scroll_dy -= 16;
@@ -469,6 +683,7 @@ static bool level_adjust_vscroll_down(int dl) {
 	if (g_vars.tilemap.y >= end_y) {
 		g_vars.tilemap.scroll_dy = 0;
 	}
+	level_animated_flag_scan(((g_vars.tilemap.y + 11) << 8) | g_vars.tilemap.x, 20, 1);   /* the row that comes in (33E6) */
 	return true;
 }
 
@@ -483,6 +698,7 @@ static bool level_adjust_vscroll_up(int dl) {
 	}
 	g_vars.tilemap.scroll_dy += 16;
 	--g_vars.tilemap.y;
+	level_animated_flag_scan((g_vars.tilemap.y << 8) | g_vars.tilemap.x, 20, 1);
 	return true;
 }
 
@@ -541,12 +757,9 @@ static void level_adjust_y_scroll() {
 			}
 			int dl = 16;
 			if (!g_vars.tilemap_adjust_player_pos_flag) {
-				const int dy = g_vars.objects_tbl[1].y_pos - g_vars.tilemap.scroll_dy;
-				const int index = dy - ((g_vars.tilemap.y + g_vars.tilemap_yscroll_diff) << 4);
-				if (index >= 0 && index < 132) {
-					dl = vscroll_offsets_data[index];
-				} else {
-					print_debug(DBG_GAME, "Invalid scroll down delta %d", index);
+				const int dy = g_vars.objects_tbl[1].y_pos - (uint8_t)g_vars.tilemap.scroll_dy;   /* 574B */
+				const int index = (int16_t)(dy - ((g_vars.tilemap.y + g_vars.tilemap_yscroll_diff) << 4));
+				if (!vscroll_step(index, &dl)) {
 					return;
 				}
 			}
@@ -558,12 +771,9 @@ static void level_adjust_y_scroll() {
 	}
 	int dl = 16;
 	if (!g_vars.tilemap_adjust_player_pos_flag) {
-		const int dy = g_vars.objects_tbl[1].y_pos - g_vars.tilemap.scroll_dy;
-		const int index = ((g_vars.tilemap.y + g_vars.tilemap_yscroll_diff) << 4) - dy;
-		if (index >= 0 && index < 132) {
-			dl = vscroll_offsets_data[index];
-		} else {
-			print_debug(DBG_GAME, "Invalid scroll up delta %d", index);
+		const int dy = g_vars.objects_tbl[1].y_pos - (uint8_t)g_vars.tilemap.scroll_dy;
+		const int index = (int16_t)(((g_vars.tilemap.y + g_vars.tilemap_yscroll_diff) << 4) - dy);
+		if (!vscroll_step(index, &dl)) {
 			return;
 		}
 	}
@@ -610,12 +820,17 @@ static void level_init_tilemap() {
 }
 
 void level_player_die() {
-	g_vars.restart_level_flag = 2;
+	/* 65BA: dying twice before the restart costs one life, and with none left the game ends
+	 * without a restart being scheduled */
+	if (g_vars.restart_level_flag != 0) {
+		return;
+	}
 	if (g_vars.player_lifes != 0) {
 		if ((g_options.cheats & CHEATS_UNLIMITED_LIFES) == 0) {
 			--g_vars.player_lifes;
 			g_vars.player_energy = 0;
 		}
+		g_vars.restart_level_flag = 2;
 	} else {
 		g_vars.player_death_flag = 1;
 	}
@@ -663,7 +878,6 @@ static void level_update_tile_type_2(bool tile_flag) {
 		return;
 	}
 	level_player_die();
-	g_vars.restart_level_flag = 2;
 }
 
 static int level_get_tile_player_offset(uint8_t attr) {
@@ -799,7 +1013,19 @@ static void level_update_tile_attr2_type1() {
 
 static void level_update_player_jump();
 
+/* The original keeps the player's height in DH while it walks the tiles up his body, and the
+ * nudge at the end of the routine below (5C54) reuses DX for its direction without saving
+ * it. After a nudge to the left the "height" is 255 and fifteen rows above the head are
+ * tested for deadly tiles; after one to the right it is 0 and none are. Ceiling icicles kill
+ * from far below because of it. -1: DX was left alone. */
+static int tile0_height_override;
+
+/* [8AF0] the step counter at the last bonus pickup that counted, so a second hit within six steps
+ * does not count again. Part of the saved state. */
+static uint16_t bonus_draw_counter;
+
 static void level_update_tile0(uint16_t offset) {
+	tile0_height_override = -1;
 	if (g_vars.objects_tbl[1].y_pos <= -1) {
 		level_update_player_jump();
 		g_vars.player_tile_flags = 0xFF;
@@ -819,6 +1045,9 @@ static void level_update_tile0(uint16_t offset) {
 					break;
 				}
 				level_set_tile(g_vars.decor_tile0_offset, tile_num);
+				if (!tile_has_colour0[tile_num]) {   /* 5C8B */
+					level_tile_replaced(g_vars.decor_tile0_offset);
+				}
 			}
 		}
 		tile_num = level_get_tile(offset_nextline);
@@ -826,6 +1055,9 @@ static void level_update_tile0(uint16_t offset) {
 			g_vars.decor_tile0_offset = offset_nextline;
 			++tile_num;
 			level_set_tile(g_vars.decor_tile0_offset, tile_num);
+			if (!tile_has_colour0[tile_num]) {
+				level_tile_replaced(g_vars.decor_tile0_offset);
+			}
 		}
 	}
 	switch (attr1) {
@@ -855,7 +1087,8 @@ static void level_update_tile0(uint16_t offset) {
 		print_warning("Unhandled level_update_tile0 attr1 %d", attr1);
 		break;
 	}
-	if (offset < 0x100 || g_vars.objects_tbl[1].data.p.y_velocity >= 0) {
+	/* 5C1F is "jg": only a downward speed skips the check below, standing still does not */
+	if (offset < 0x100 || g_vars.objects_tbl[1].data.p.y_velocity > 0) {
 		return;
 	}
 	offset -= 0x100;
@@ -890,10 +1123,12 @@ static void level_update_tile0(uint16_t offset) {
 		al = level_get_tile(offset + 0x100);
 		al = g_res.level.tile_attributes0[al];
 		if (al != 0) {
+			tile0_height_override = (dx < 0) ? 0xFF : 0;
 			return;
 		}
 	}
 	g_vars.objects_tbl[1].x_pos += 2 * dx;
+	tile0_height_override = (dx < 0) ? 0xFF : 0;
 }
 
 static void level_update_tile_type_0(uint16_t offset) {
@@ -965,7 +1200,58 @@ static void level_reset_objects() {
 	g_vars.objects_tbl[1].y_pos = (g_options.start_ypos16 < 0) ? g_res.level.start_y_pos : (g_options.start_ypos16 << 4);
 }
 
+/* What the original does at 5225 before anything else: it clears the 72 bytes of play state at
+ * 6BC0..6C07 and copies the level's tables (monsters, items, bonuses, gates, platforms) back
+ * from the snapshot taken at load. Upstream took the snapshot and never used it, and reset a
+ * handful of the variables by name; a swing in progress survived a death and crashed, the
+ * step counter kept its parity, killed monsters stayed dead. */
+static void level_reset_state() {
+	uint16_t column_offsets[MAX_LEVEL_COLUMNS];
+	for (int i = 0; i < MAX_LEVEL_COLUMNS; ++i) {
+		column_offsets[i] = g_res.level.columns_tbl[i].tiles_offset_buf;
+	}
+	g_res.level = g_res.restart;
+	for (int i = 0; i < MAX_LEVEL_COLUMNS; ++i) {
+		g_res.level.columns_tbl[i].tiles_offset_buf = column_offsets[i];
+	}
+	g_vars.tilemap.scroll_dy = 0;
+	g_vars.player_flying_flag = false;
+	g_vars.player_flying_counter = 0;
+	g_vars.player_flying_anim_index = 0;
+	g_vars.player_gravity_flag = 0;
+	g_vars.player_runup_counter = 0;
+	g_vars.player_prev_y_pos = 0;
+	g_vars.monster.type0_hdir = 0;
+	g_vars.player_club_anim_duration = 0;
+	g_vars.player_club_powerup_duration = 0;
+	g_vars.player_current_anim_type = 0;
+	g_vars.player_anim_0x40_flag = 0;
+	g_vars.player_anim2_counter = 0;
+	g_vars.player_jumping_counter = 0;
+	g_vars.player_moving_counter = 0;
+	g_vars.level_animated_tiles_counter = 0;
+	g_vars.level_draw_counter = 0;
+	g_vars.input.key_hdir = 0;
+	g_vars.input.key_vdir = 0;
+	g_vars.player_hit_monster_counter = 0;
+	g_vars.shake_screen_counter = 0;
+	g_vars.shake_screen_voffset = 0;
+	g_vars.level_xscroll_center_flag = 0;
+	g_vars.level_yscroll_center_flag = 0;
+	g_vars.player_tile_flags = 0;
+	g_vars.snow.value = 0;
+	g_vars.level_force_x_scroll_flag = 0;
+	g_vars.player_bonus_letters_blinking_counter = 0;
+	g_vars.bonus_energy_counter = 0;   /* 6BC5: food eaten towards the next heart */
+	g_vars.snow.counter = 0;           /* 52D2 */
+	g_vars.snow.pattern = (g_vars.level_num != 15) ? snow_pattern1_data : snow_pattern2_data;   /* 52CF: the storm starts over after a death */
+	g_vars.player_update_counter = 0;
+	g_vars.light.state = 0;
+	g_vars.light.palette_counter = 0;
+}
+
 static void level_reset() {
+	level_reset_state();
 	g_vars.tilemap_noscroll_flag = 0;
 	g_vars.player_nojump_counter = 0;
 	g_vars.player_action_counter = 0;
@@ -989,7 +1275,15 @@ static void level_reset() {
 		g_vars.snow.random_tbl[i] = (al << 8) | al;
 	}
 	for (int i = 0; i < 20; ++i) {
-		g_vars.fly_tbl[i].x_pos = _undefined;
+		/* 5275 fills the whole table with the 55AA marker. A new fly does not set its own
+		 * counter, so what the fill leaves there decides its first step. */
+		struct fly_t *p = &g_vars.fly_tbl[i];
+		p->x_pos = _undefined;
+		p->y_pos = _undefined;
+		p->x_delta = (int8_t)0xAA;
+		p->y_delta = 0x55;
+		p->unk6 = 0xAA;
+		p->unk7 = 0x55;
 	}
 	level_reset_columns_tiles();
 	for (int i = 0; i < 20; ++i) {
@@ -1093,6 +1387,9 @@ void level_add_object23_bonus(int x_vel, int y_vel, int count) {
 }
 
 bool level_objects_collide(const struct object_t *si, const struct object_t *di) {
+	/* 8DAB clears this on every call. Upstream never cleared it, so after the first monster
+	 * was jumped on, every later touch counted as a jump and monsters stopped hurting. */
+	g_vars.player_jump_monster_flag = 0;
 	const int dx = abs(si->x_pos - di->x_pos);
 	if (dx >= 64) {
 		return false;
@@ -1152,7 +1449,7 @@ static void level_monster_die(struct object_t *obj, struct level_monster_t *m, s
 	do {
 		struct object_t *score_obj = level_add_object75_score(obj, num);
 		if (score_obj) {
-			score_obj->data.t.counter = count << 2;
+			score_obj->data.t.counter -= count << 2;   /* 8CCC subtracts; upstream assigned, and the score flashed for 3 steps instead of 40 */
 		}
 		obj->y_pos += 7;
 		obj->x_pos += 9;
@@ -1197,7 +1494,7 @@ static bool level_collide_axe_monsters(struct object_t *axe_obj) {
 		if (!level_objects_collide(axe_obj, obj)) {
 			continue;
 		}
-		obj->data.m.flags |= 0x40;
+		obj->spr_num |= 0x4000;   /* flash; byte 5 is the sprite word, see monsters.c */
 		obj->data.m.energy -= g_vars.player_club_power;
 		if (obj->data.m.energy < 0) {
 			play_sound(2);
@@ -1227,7 +1524,7 @@ void level_add_bonuses_4x() {
 	int y_vel = -160;
 	for (int i = 0; i < 4; ++i) {
 		g_vars.current_bonus.spr_num = level_get_random_bonus_spr_num();
-		level_add_object23_bonus(x_vel, y_vel, 4);
+		level_add_object23_bonus(x_vel, y_vel, 1);   /* one each (952A); upstream made four of every one */
 		x_vel = -x_vel;
 		if (x_vel >= 0) {
 			x_vel -= 16;
@@ -1238,6 +1535,7 @@ void level_add_bonuses_4x() {
 
 static bool level_update_found_bonus_tile(struct level_bonus_t *bonus) {
 	const uint16_t pos = bonus->pos;
+	++g_vars.level_current_secrets_count;   /* every tile uncovered counts (8BA1) */
 	bonus->pos = 0xFFFF;
 	level_set_tile(pos, bonus->tile_num1);
 	int8_t al = (pos & 0xFF) - g_vars.tilemap.x;
@@ -1248,13 +1546,15 @@ static bool level_update_found_bonus_tile(struct level_bonus_t *bonus) {
 	if (ah < 0 || ah >= (TILEMAP_SCREEN_H / 16) + 1) {
 		return false;
 	}
+	animated_tiles_flag = 1;   /* 8C02 */
 	return false;
 }
 
 static bool level_handle_bonuses_found(struct object_t *obj, struct level_bonus_t *bonus) {
 	const uint16_t pos = bonus->pos;
-	const int y_pos = ((pos >> 8)   << 4) + 8;
-	const int x_pos = ((pos & 0xFF) << 4) + 12;
+	/* 8A9D: 8 across and 12 down inside the tile; upstream had the two swapped */
+	const int y_pos = ((pos >> 8)   << 4) + 12;
+	const int x_pos = ((pos & 0xFF) << 4) + 8;
 	level_init_object_hit_from_xy_pos(x_pos, y_pos);
 	if (bonus->count & 0x80) {
 		--bonus->count;
@@ -1273,14 +1573,12 @@ static bool level_handle_bonuses_found(struct object_t *obj, struct level_bonus_
 		g_vars.current_bonus.spr_num = 110 + num;
 		g_vars.current_bonus.y_pos -= 112;
 		level_add_object23_bonus(0, 0, 1);
-		++g_vars.level_current_secrets_count;
 	} else {
-		static uint16_t draw_counter = 0;
-		const int diff = abs(g_vars.level_draw_counter - draw_counter);
-		draw_counter = g_vars.level_draw_counter;
+		const int diff = abs((int16_t)(g_vars.level_draw_counter - bonus_draw_counter));
 		if (diff < 6) {
 			return true;
 		}
+		bonus_draw_counter = g_vars.level_draw_counter;   /* only a hit that counts moves it (8AF0) */
 		g_vars.current_bonus.x_pos = (pos & 0xFF) << 4;
 		g_vars.current_bonus.y_pos = (pos >> 8)   << 4;
 		int x_vel, count = 1;
@@ -1342,8 +1640,10 @@ static bool level_collide_axe_bonuses(struct object_t *obj) {
 		if (bonus->pos == 0xFFFF) {
 			continue;
 		}
+		/* the columns are compared as bytes (89E6), so column -1 at the level's left edge is
+		 * column 255 and finds what is hidden at the far right of the map */
 		const int bonus_x = bonus->pos & 0xFF;
-		if (abs(bonus_x - obj_x) > 1) {
+		if (abs((int8_t)(bonus_x - obj_x)) > 1) {
 			continue;
 		}
 		const int bonus_y = bonus->pos >> 8;
@@ -1351,32 +1651,49 @@ static bool level_collide_axe_bonuses(struct object_t *obj) {
 			continue;
 		}
 		obj->spr_num = 0xFFFF;
+		uint16_t center = bonus->pos;
 		if (level_handle_bonuses_found(obj, bonus)) {
 			continue;
 		}
+		/* 8A1A: everything hidden next to the tile is uncovered with it, and next to those in
+		 * turn. Upstream only counted the neighbours and went on with the outer loop, so a
+		 * block of hidden tiles opened one at a time and the hit never bounced the player. */
+		uint16_t stack[MAX_LEVEL_BONUSES];
+		int sp = 0;
 		memset(g_vars.level_bonuses_count_tbl, 0, 80);
-		int count = 0;
-		const uint16_t pos = bonus->pos;
-		for (int j = 0; j < MAX_LEVEL_BONUSES; ++j) {
-			struct level_bonus_t *bonus2 = &g_res.level.bonuses_tbl[j];
-			if (bonus2->pos == 0xFFFF || bonus2->pos == pos) {
-				continue;
+		while (1) {
+			for (int j = 0; j < MAX_LEVEL_BONUSES; ++j) {
+				struct level_bonus_t *bonus2 = &g_res.level.bonuses_tbl[j];
+				const uint16_t pos2 = bonus2->pos;
+				if (pos2 == 0xFFFF || pos2 == center) {
+					continue;
+				}
+				uint8_t dx = (pos2 & 0xFF) - (center & 0xFF);
+				if (dx & 0x80) {
+					dx = -dx;
+				}
+				if (dx > 1) {
+					continue;
+				}
+				uint8_t dy = (pos2 >> 8) - (center >> 8);
+				if (dy & 0x80) {
+					dy = -dy;
+				}
+				if (dy > 1) {
+					continue;
+				}
+				if (g_vars.level_bonuses_count_tbl[j] == 0) {
+					++g_vars.level_bonuses_count_tbl[j];
+					stack[sp++] = pos2;
+					level_update_found_bonus_tile(bonus2);
+				}
 			}
-			if (abs((bonus2->pos & 0xFF) - bonus_x) > 1) {
-				continue;
+			if (sp == 0) {
+				break;
 			}
-			if (abs((bonus2->pos >> 8) - bonus_y) > 1) {
-				continue;
-			}
-			if (g_vars.level_bonuses_count_tbl[j] == 0) {
-				++g_vars.level_bonuses_count_tbl[j];
-				++g_vars.level_current_secrets_count;
-				++count;
-			}
+			center = stack[--sp];
 		}
-		if (count == 0) {
-			return true;
-		}
+		return true;
 	}
 	return false;
 }
@@ -1401,8 +1718,8 @@ static void level_update_objects_axe() {
 				}
 			}
 		}
-		g_vars.player_using_club_flag = false;
 	}
+	g_vars.player_using_club_flag = false;   /* cleared whether flying or not (8946) */
 }
 
 
@@ -1421,7 +1738,9 @@ static int level_get_tile_monster_offset(uint8_t tile_num, struct object_t *obj)
 }
 
 static void level_update_monster_pos(struct object_t *obj, struct level_monster_t *m) {
-	const uint16_t pos = ((obj->y_pos >> 4) << 8) | (obj->x_pos >> 4);
+	/* the column is a byte: a monster that has walked off the left edge reads the far end of
+	 * the same row, it does not drop out of the map */
+	const uint16_t pos = ((obj->y_pos >> 4) << 8) | ((obj->x_pos >> 4) & 0xFF);
 	uint8_t dl = level_get_tile(pos);
 	uint8_t dh = level_get_tile(pos - 0x100);
 	int x_vel = obj->data.m.x_velocity;
@@ -1630,7 +1949,8 @@ static void level_update_objects_bonuses() {
 			obj->x_pos = 0;
 			obj->x_velocity = -obj->x_velocity;
 		}
-		obj->y_pos += (obj->data.t.y_velocity >> 4);
+		const int y_step = obj->data.t.y_velocity >> 4;
+		obj->y_pos += y_step;
 		const int dy = obj->data.t.y_velocity + 9;
 		if (dy < 256) {
 			obj->data.t.y_velocity = dy;
@@ -1645,18 +1965,18 @@ static void level_update_objects_bonuses() {
 			}
 			continue;
 		}
-		const uint16_t pos = ((obj->y_pos >> 4) << 8) | (obj->x_pos >> 4);
-		if (dy > 0) {
+		const uint16_t pos = ((obj->y_pos >> 4) << 8) | ((obj->x_pos >> 4) & 0xFF);
+		if (y_step > 0) {   /* the step just taken (61A0), not the speed after gravity */
 			const int tile_num = level_get_tile(pos);
 			uint8_t al = g_res.level.tile_attributes1[tile_num];
 			if (al != 0) {
 				/* bounce on the ground */
 				obj->data.t.y_velocity = -obj->data.t.y_velocity;
 				obj->data.t.y_velocity >>= 1;
-				const bool x_direction = (obj->x_velocity < 0);
+				const uint8_t x_hi = (uint16_t)obj->x_velocity >> 8;
 				const int dx = (obj->x_velocity < 0) ? -8 : 8;
 				obj->x_velocity -= dx;
-				if (x_direction != (obj->x_velocity < 0)) {
+				if (x_hi != (uint8_t)((uint16_t)obj->x_velocity >> 8)) {   /* 61C7 compares the high bytes */
 					obj->x_velocity = 0;
 				}
 			}
@@ -1675,7 +1995,7 @@ static void level_update_objects_bonuses() {
 			continue;
 		}
 		if (num < 73) {
-			obj->spr_num = num + 1;
+			obj->spr_num += 1;   /* the flag bits stay (61FA) */
 		} else if (num == 73) {
 			obj->spr_num = 70;
 		}
@@ -2003,7 +2323,8 @@ static void level_update_player_anim_3_6_7(uint8_t al) {
 			dy = -32;
 			if (al != 3) {
 				dy = -48;
-				if (g_vars.level_draw_counter & 3) {
+				/* every fourth step only (5E21); upstream had the test inverted */
+				if ((g_vars.level_draw_counter & 3) == 0) {
 					level_init_object_hit_from_player_pos();
 				}
 			}
@@ -2035,8 +2356,9 @@ static void level_update_player_anim_3_6_7(uint8_t al) {
 				}
 				obj->spr_num = num;
 				obj->x_velocity = x_vel;
-				obj->x_pos = g_vars.objects_tbl[1].x_pos + (x_vel >> 4);
-				obj->y_pos = g_vars.objects_tbl[1].y_pos + (y_vel >> 4);
+				/* thrown from where the club is (slot 0, 6061), not from the player's feet */
+				obj->x_pos = g_vars.objects_tbl[0].x_pos + (x_vel >> 4);
+				obj->y_pos = g_vars.objects_tbl[0].y_pos + (y_vel >> 4);
 				g_vars.objects_tbl[0].spr_num = 0xFFFF;
 				return;
 			}
@@ -2079,9 +2401,11 @@ static void level_update_player_anim_0(uint8_t al) {
 		}
 		return;
 	}
+	/* From here down this follows the original at 5D1E..5DFD branch for branch. */
 	const int x_vel = abs(g_vars.objects_tbl[1].x_velocity);
 	if (x_vel >= 8) {
-		const bool same_direction = ((g_vars.objects_tbl[1].spr_num & 0x8000) != 0) && (g_vars.objects_tbl[1].x_velocity < 0);
+		/* sliding to a stop: facing the way he moves, either way (5D2C compares the two sign bits) */
+		const bool same_direction = ((g_vars.objects_tbl[1].spr_num & 0x8000) != 0) == (g_vars.objects_tbl[1].x_velocity < 0);
 		if (same_direction) {
 			const uint8_t *anim = level_update_player_anim1_num(18, 36);
 			level_update_object_anim(anim);
@@ -2091,53 +2415,51 @@ static void level_update_player_anim_0(uint8_t al) {
 			g_vars.objects_tbl[1].data.p.current_anim_num = 0;
 			return;
 		}
-
 	} else if (x_vel == 0) {
-		if (g_vars.player_moving_counter >= 30) {
-			if ((g_vars.input.key_right & g_vars.input.key_left) == 0) {
-				/* player stopped moving, show exhausted animation */
-				g_vars.player_moving_counter -= 3;
-				const uint8_t *anim = level_update_player_anim1_num(16, 32);
-				level_update_object_anim(anim);
-				g_vars.objects_tbl[1].data.p.current_anim_num = 0;
-				return;
-			}
-		} else {
-			if ((g_vars.input.key_right & g_vars.input.key_left) != 0) {
-				const uint8_t *anim = level_update_player_anim1_num(19, 38);
-				level_update_object_anim(anim);
-				if ((g_res.level.scrolling_mask & 2) == 0 && g_vars.tilemap_noscroll_flag == 0) {
-					const int dx = (g_vars.objects_tbl[1].x_pos >> 4) - g_vars.tilemap.x;
-					if ((g_vars.objects_tbl[1].spr_num & 0x8000) == 0) {
-						if (dx > 2) {
-							level_adjust_hscroll_right();
-						}
-					} else {
-						if (dx < 17) {
-							level_adjust_hscroll_left();
-						}
+		const bool both = (g_vars.input.key_right & g_vars.input.key_left) != 0;
+		bool pushing = both;   /* left and right held together; the DOS game's second fire key is not on the pad */
+		if (!pushing && g_vars.player_moving_counter >= 30) {
+			/* player stopped moving, show exhausted animation */
+			g_vars.player_moving_counter -= 3;
+			const uint8_t *anim = level_update_player_anim1_num(16, 32);
+			level_update_object_anim(anim);
+			g_vars.objects_tbl[1].data.p.current_anim_num = 0;
+			return;
+		}
+		if (pushing && g_vars.level_force_x_scroll_flag == 0) {
+			const uint8_t *anim = level_update_player_anim1_num(19, 38);
+			level_update_object_anim(anim);
+			if ((g_res.level.scrolling_mask & 2) == 0 && g_vars.tilemap_noscroll_flag == 0) {
+				const int dx = (g_vars.objects_tbl[1].x_pos >> 4) - g_vars.tilemap.x;
+				if ((g_vars.objects_tbl[1].spr_num & 0x8000) == 0) {
+					if ((uint16_t)dx > 2) {
+						level_adjust_hscroll_right();
+					}
+				} else {
+					if ((uint16_t)dx < 17) {
+						level_adjust_hscroll_left();
 					}
 				}
+			}
+			g_vars.objects_tbl[1].data.p.current_anim_num = 0;
+			return;
+		}
+		/* show idle animation */
+		static const uint16_t data[] = { 16, 96, 128, 176, 256, 512 };
+		const uint16_t timer = timer_get_counter() & 511;
+		int offset = 0;
+		while (1) {
+			if (timer < data[offset]) {
+				break;
+			}
+			++offset;
+			if (timer < data[offset]) {
+				const uint8_t *anim = level_update_player_anim1_num(17, 34);
+				level_update_object_anim(anim);
 				g_vars.objects_tbl[1].data.p.current_anim_num = 0;
 				return;
 			}
-			/* show idle animation */
-			static const uint16_t data[] = { 16, 96, 128, 176, 256, 512 };
-			const uint16_t timer = timer_get_counter() & 511;
-			int offset = 0;
-			while (1) {
-				if (timer < data[offset]) {
-					break;
-				}
-				++offset;
-				if (timer < data[offset]) {
-					const uint8_t *anim = level_update_player_anim1_num(17, 34);
-					level_update_object_anim(anim);
-					g_vars.objects_tbl[1].data.p.current_anim_num = 0;
-					return;
-				}
-				++offset;
-			}
+			++offset;
 		}
 	}
 	const uint8_t *p = object_anim_tbl[al];
@@ -2184,7 +2506,9 @@ static void level_update_player_anim_2_helper(uint8_t al) {
 	} else {
 		level_update_player_y_velocity(192);
 	}
-	if (g_vars.objects_tbl[1].x_velocity >= 48) {
+	/* The original compares unsigned here (5F83, jc), so any leftward speed counts as "at
+	 * least 48" and takes the friction branch. Jumping left and right differ because of it. */
+	if ((uint16_t)g_vars.objects_tbl[1].x_velocity >= 48) {
 		level_update_player_x_velocity();
 	} else {
 		level_update_player_hdir_x_velocity(48);
@@ -2223,9 +2547,16 @@ static void level_update_player_anim_4(uint8_t al) {
 	if (x_vel > 32) {
 		level_update_player_anim_0(al);
 	} else {
+		/* 5E89 leaves the speed in the register 637B then reads as the animation number, so
+		 * the number stored is the speed's low byte and the crouch restarts whenever the
+		 * speed changes. The frames shown depend on it. */
+		const uint8_t num = (uint8_t)x_vel;
 		level_update_player_hdir_x_velocity(32);
-		const uint8_t *p = level_update_player_anim2_num(al, al * 2);
-		level_update_object_anim(p);
+		if (g_vars.objects_tbl[1].data.p.current_anim_num != num) {
+			g_vars.objects_tbl[1].data.p.current_anim_num = num;
+			g_vars.objects_tbl[1].data.p.anim = object_anim_tbl[al];
+		}
+		level_update_object_anim(g_vars.objects_tbl[1].data.p.anim);
 	}
 }
 
@@ -2236,7 +2567,7 @@ static void level_update_player_anim_5(uint8_t al) {
 	}
 	g_vars.player_runup_counter = 0;
 	g_vars.player_action_counter = 4;
-	level_update_player_club_power();
+	/* the club charges once a step (5EC3); upstream called it twice */
 	const uint8_t *p = level_update_player_anim2_num(al, al * 2);
 	level_update_object_anim(p);
 	level_update_player_x_velocity();
@@ -2246,8 +2577,14 @@ static void level_update_player_anim_5(uint8_t al) {
 static void level_update_player_anim_8(uint8_t al) {
 	level_update_screen_x_velocity();
 	level_update_player_x_velocity();
-	const uint8_t *p = level_update_player_anim2_num(al, al * 2);
-	level_update_object_anim(p);
+	/* 633A returns the new speed in ax and 5CE4 goes on to use al as the animation number:
+	 * a player hit while standing still keeps the animation he had, see 4 above. */
+	const uint8_t num = (uint8_t)g_vars.objects_tbl[1].x_velocity;
+	if (g_vars.objects_tbl[1].data.p.current_anim_num != num) {
+		g_vars.objects_tbl[1].data.p.current_anim_num = num;
+		g_vars.objects_tbl[1].data.p.anim = object_anim_tbl[al];
+	}
+	level_update_object_anim(g_vars.objects_tbl[1].data.p.anim);
 }
 
 static void level_update_player_anim_34(uint8_t al) {
@@ -2287,8 +2624,15 @@ static void level_update_player_decor() {
 			level_update_tile_type_2(0);
 		}
 	}
+	/* The original builds the map offset by adding the column to a word holding the row in its
+	 * high byte (5AB4, 5ADB, 5B78). A column of -1, at the level's left edge, therefore borrows
+	 * from the row and lands on column 255 of the row above; OR-ing the two does not. */
+	const uint16_t row_word = (uint16_t)(((y_pos & 0xFF) << 8) | ((y_pos >> 8) & 0xFF));
 	g_vars.player_tile_flags = 0;
-	level_update_tile0((y_pos << 8) | x_pos);
+	level_update_tile0((uint16_t)(row_word + x_pos));
+	if (tile0_height_override >= 0) {
+		spr_h = tile0_height_override;
+	}
 	if (g_vars.player_tile_flags == 1) {
 		if (g_vars.level_force_x_scroll_flag != 0) {
 			level_player_reset();
@@ -2305,7 +2649,7 @@ static void level_update_player_decor() {
 	if (g_vars.objects_tbl[1].y_pos <= 0) {
 		return;
 	}
-	int pos = (y_pos << 8) | ((dx + g_vars.objects_tbl[1].x_pos) >> 4);
+	int pos = (uint16_t)(row_word + ((dx + g_vars.objects_tbl[1].x_pos) >> 4));
 	level_update_tile1(pos);
 	while (1) {
 		pos -= 0x100;
@@ -2680,10 +3024,31 @@ static void level_update_player_collision() {
 		if (!level_objects_collide(obj, obj_player)) {
 			continue;
 		}
+		const int spr = obj->spr_num & 0x1FFF;
+		if (spr == 229 || spr == 300 || spr == 306 || spr == 308 || spr == 310) {
+			continue;   /* shots and falling things are never picked up (843B) */
+		}
 		g_vars.current_bonus.spr_num = obj->spr_num;
-		const int num = (obj->spr_num & 0x1FFF) - 53;
+		const int num = spr - 53;
 		obj->spr_num = 0xFFFF;
-		if (num == 226) { /* end of level semaphore */
+		if (spr == 458 || spr == 459) { /* boss projectiles: the sprite itself is 0x1CA (8463), upstream compared it after subtracting 53 and they never hit */
+			if (g_options.cheats & CHEATS_UNLIMITED_ENERGY) {
+				continue;
+			}
+			if (g_vars.player_energy < 1) {
+				level_player_die();
+			} else {
+				play_sound(1);
+				g_vars.objects_tbl[1].hit_counter = 44;
+				g_vars.objects_tbl[1].data.p.special_anim_num = 0;
+				g_vars.objects_tbl[1].data.p.current_anim_num = 8;
+				--g_vars.player_energy;
+				const uint8_t energy = g_vars.player_energy;
+				g_vars.player_energy = 1;
+				level_add_object23_bones();
+				g_vars.player_energy = energy;
+			}
+		} else if (num == 226) { /* end of level semaphore */
 			if (g_vars.level_num == 2) {
 				g_vars.level_num = 12;
 			} else if (g_vars.level_num == 13) {
@@ -2712,9 +3077,12 @@ static void level_update_player_collision() {
 				assert(item >= &g_res.level.items_tbl[0] && item < &g_res.level.items_tbl[MAX_LEVEL_ITEMS]);
 				item->spr_num -= 1;
 			}
+			return;   /* 8853 */
 		} else if (num == 174) {
-			++g_vars.player_lifes;
 			play_sound(4);
+			if (g_vars.player_lifes < 99) {   /* 65DD */
+				++g_vars.player_lifes;
+			}
 			level_add_object75_score(&g_vars.objects_tbl[1], 227);
 			level_clear_item(obj);
 		} else if (num == 13) {
@@ -2795,9 +3163,9 @@ static void level_update_player_collision() {
 			}
 		} else if (num <= 166) {
 			play_sound(8);
-			if (num == 145) { /* tap */
+			if (num == 145) { /* tap: the flies scatter for 7 steps (8891), they are not removed */
 				for (int i = 0; i < 20; ++i) {
-					g_vars.fly_tbl[i].x_pos = _undefined;
+					g_vars.fly_tbl[i].unk7 = 7;
 				}
 			}
 			const int index = num - 57;
@@ -2814,26 +3182,27 @@ static void level_update_player_collision() {
 			level_clear_item(obj);
 			level_add_object75_score(obj, 228);
 		} else if (num == 173) {
-			play_sound(4);
-			if (g_vars.player_energy < 3) {
-				++g_vars.player_energy;
-				level_clear_item(obj);
+			if (g_vars.player_energy >= 3) {
+				return;   /* 8533: gone all the same, and nothing after it is looked at this step */
 			}
+			++g_vars.player_energy;
+			play_sound(4);
+			level_clear_item(obj);
 		} else if (num == 169) {
 			play_sound(0);
 			for (int i = 0; i < MONSTERS_COUNT; ++i) {
-				struct object_t *obj = &g_vars.objects_tbl[11 + i];
-				if (obj->spr_num == 0xFFFF) {
+				struct object_t *mobj = &g_vars.objects_tbl[11 + i];
+				if (mobj->spr_num == 0xFFFF) {
 					continue;
 				}
-				struct level_monster_t *m = obj->data.m.ref;
+				struct level_monster_t *m = mobj->data.m.ref;
 				if (m->flags & 0x10) {
 					continue;
 				}
-				if ((obj->spr_num & 0x2000) == 0) {
+				if ((mobj->spr_num & 0x2000) == 0) {
 					continue;
 				}
-				level_monster_die(obj, m, obj_player);
+				level_monster_die(mobj, m, obj);   /* the item is the attacker here (870B) */
 			}
 			g_vars.shake_screen_counter = 9;
 			level_clear_item(obj);
@@ -2859,6 +3228,7 @@ static void level_update_player_collision() {
 				level_add_bonuses_4x();
 			}
 			level_clear_item(obj);
+			level_add_object75_score(obj, 231);   /* 8790 */
 		} else if (num == 181) { /* light off */
 			if (g_vars.light.state != 1) {
 				play_sound(1);
@@ -2876,23 +3246,6 @@ static void level_update_player_collision() {
 				g_vars.light.state = 0;
 			}
 			level_clear_item(obj);
-		} else if (num == 458 || num == 459) { /* boss projectiles */
-			if (g_options.cheats & CHEATS_UNLIMITED_ENERGY) {
-				continue;
-			}
-			if (g_vars.player_energy < 1) {
-				level_player_die();
-			} else {
-				play_sound(1);
-				g_vars.objects_tbl[1].hit_counter = 44;
-				g_vars.objects_tbl[1].data.p.special_anim_num = 0;
-				g_vars.objects_tbl[1].data.p.current_anim_num = 8;
-				--g_vars.player_energy;
-				const uint8_t energy = g_vars.player_energy;
-				g_vars.player_energy = 1;
-				level_add_object23_bones();
-				g_vars.player_energy = energy;
-			}
 		}
 	}
 }
@@ -2915,7 +3268,7 @@ static void level_update_objects_items() {
 		}
 		obj->x_pos = level_item->x_pos;
 		int16_t dy_pos = 0;
-		if (g_vars.level_draw_counter & 1) {
+		if ((g_vars.level_draw_counter & 1) == 0) {   /* on even steps (8985) */
 			dy_pos = level_item->y_delta + 1;
 			level_item->y_delta = dy_pos;
 			if (dy_pos >= 4) {
@@ -2938,6 +3291,12 @@ static void level_update_objects_items() {
 	} while (--count != 0);
 }
 
+static void level_draw_panel();
+static void level_draw_objects();
+static void level_draw_front_tiles();
+static void level_draw_flies();
+static void level_draw_snow();
+
 static void level_update_gates() {
 	if (g_vars.player_action_counter == 0) {
 		return;
@@ -2948,7 +3307,7 @@ static void level_update_gates() {
 	uint16_t pos = level_get_player_tile_pos();
 	for (int i = 0; i < MAX_LEVEL_GATES; ++i) {
 		struct level_gate_t *gate = &g_res.level.gates_tbl[i];
-		if (gate->enter_pos == pos && g_vars.input.key_down) {
+		if (gate->enter_pos == pos) {   /* 532C: the crouch that armed the counter is enough, the key is not asked again */
 			g_vars.objects_tbl[1].x_velocity = 0;
 			g_vars.objects_tbl[1].data.p.y_velocity = 0;
 			video_transition_close();
@@ -3004,10 +3363,20 @@ static void level_update_gates() {
 				g_vars.boss_level5.idle_counter = 8;
 				memset(&g_vars.objects_tbl[91], 0xFF, sizeof(struct object_t) * 6);
 			}
+			/* 53E7: the original draws the room it arrives in once, in full, before it opens
+			 * the view. That draw counts a step, moves the flies and the snow and decides
+			 * which objects are on screen, so leaving it out put everything one step out. */
+			level_draw_tilemap();
+			level_draw_panel();
 			level_update_objects_decors();
 			level_update_objects_items();
 			level_update_objects_monsters();
+			level_draw_objects();
+			level_draw_front_tiles();
+			level_draw_flies();
+			level_draw_snow();
 			video_transition_open();
+			g_sys.render_clear_sprites();   /* this step's own draw follows */
 			break;
 		}
 	}
@@ -3022,7 +3391,10 @@ static void level_update_columns() {
 			continue;
 		}
 		if (pos != 0xFFFE) {
-			const int x = -(pos - player_pos);
+			/* 541C..5423, unsigned: the player has to be on the trigger or up to eight tiles
+			 * past it. Signed, as upstream had it, every column ahead of the player was already
+			 * rising when the level began. */
+			const uint16_t x = (uint16_t)(player_pos - pos);
 			if (x <= 8) {
 				column->trigger_pos = 0xFFFE;
 				g_vars.shake_screen_counter = 7;
@@ -3038,6 +3410,7 @@ static void level_update_columns() {
 		for (int y = 0; y < column->h; ++y) {
 			for (int x = 0; x < column->w; ++x) {
 				g_res.leveldat[pos + x] = g_res.leveldat[pos + 0x100 + x];
+				level_tile_replaced(pos + x);   /* 5463 */
 			}
 			pos += 0x100;
 		}
@@ -3045,6 +3418,7 @@ static void level_update_columns() {
 		const uint16_t offset = column->tiles_offset_buf;
 		for (int x = 0; x < column->w; ++x) {
 			g_res.leveldat[pos + x] = g_vars.columns_tiles_buf[offset + x];
+			level_tile_replaced(pos + x);
 		}
 		column->tiles_offset_buf -= column->w;
 		--column->y_target;
@@ -3082,6 +3456,10 @@ static void level_clear_items_spr_num_tbl() {
 }
 
 static bool level_update_objects_anim() {
+	if (g_vars.level_completed_flag != 0 || g_vars.restart_level_flag == 1 || g_vars.player_death_flag != 0) {
+		/* the animations below keep their state on the C stack, a state cannot be saved in them */
+		savestate_set_context(SAVESTATE_MODAL);
+	}
 	if (g_vars.level_completed_flag == 1) {
 		if (g_vars.level_num < 10) {
 			level_completed_bonuses_animation();
@@ -3122,7 +3500,9 @@ static bool level_update_objects_anim() {
 			level_init_tilemap();
 			for (int i = 0; i < MAX_LEVEL_ITEMS; ++i) {
 				const uint16_t spr_num = spr_num_tbl[i];
-				const uint16_t num = spr_num - 53;
+				/* 4FC9: the test is on the item as the level file has it, low byte only. Those
+				 * kinds come back after a death; the rest stay as the player left them. */
+				const uint8_t num = (g_res.level.items_tbl[i].spr_num - 53) & 0xFF;
 				if (num == 13 || num == 44 || num == 65 || num == 169 || num == 170 || num == 182 || num == 224) {
 					continue;
 				}
@@ -3262,20 +3642,85 @@ static void level_update_light_palette() {
 	}
 }
 
-static void level_wait() {
-	update_input();
-	const int diff = (g_vars.timestamp + (1000 / 30)) - g_sys.get_timestamp();
-	g_sys.sleep(MAX(diff, 10));
+/* Select pauses a level. The DOS game has no pause; a handheld needs one. The step loop simply
+ * stops here, so nothing in the game's state knows it happened. A save request is still served
+ * (the level is at its safe point), a load ends the pause and takes the normal path. */
+/* the platform shows the frozen frame its own way and keeps the sound quiet meanwhile */
+extern void plat_pause_show(void);
+extern void plat_pause_hide(void);
+
+static void level_pause_check() {
+	static bool select_was_down;
+	const bool down = g_sys.input.digit2;
+	const bool pressed = down && !select_was_down;
+	select_was_down = down;
+	if (!pressed) {
+		return;
+	}
+	plat_pause_show();
+	bool released = false;
+	while (!g_sys.input.quit) {
+		g_sys.sleep(20);
+		g_sys.process_events();
+		const int req = plat_savestate_poll();
+		if (req == 2) {
+			break;
+		}
+		if (req == 1) {
+			savestate_service_level();
+		}
+		if (!g_sys.input.digit2) {
+			released = true;
+		} else if (released) {
+			break;
+		}
+	}
+	select_was_down = g_sys.input.digit2;
+	plat_pause_hide();
 	g_vars.timestamp = g_sys.get_timestamp();
 }
 
+static void level_wait() {
+	update_input();
+	/* The original waits for three ticks of its 72.8 Hz timer (1193182 / 0x4000) between
+	 * steps: 41.194 ms, 24.3 steps a second. Measured on the original; upstream had 30. */
+	static uint32_t frac;
+	frac += 194;
+	const int period = 41 + frac / 1000;
+	frac %= 1000;
+	const uint32_t target = g_vars.timestamp + period;
+	const int diff = (int)(target - g_sys.get_timestamp());
+	if (diff > 0) {
+		g_sys.sleep(diff);
+		g_vars.timestamp = target;
+	} else {
+		/* late, as a slow PC would be: carry on from now rather than catching up */
+		g_vars.timestamp = g_sys.get_timestamp();
+	}
+}
+
+#ifdef P2_TRACE
+extern void trace_step(void);   /* tests: one record per game step (verify/blues_trace.c) */
+#endif
+
 static void level_sync() {
+#ifdef P2_TRACE
+	trace_step();
+#endif
 	g_sys.copy_bitmap(g_res.vga, GAME_SCREEN_W, GAME_SCREEN_H);
 	g_sys.update_screen();
+	/* Here, while the frame's sprites are still queued: the pause picture is this frame again.
+	 * It reads the buttons as the previous step saw them, one step late. */
+	level_pause_check();
 	g_sys.render_clear_sprites();
 	level_wait();
 }
 
+/* Mirrors the original's loop at 269A. Bit 0x2000 of spr_num means "was on screen this step" and
+ * the collision code reads it, so it has to be exact: cleared for every live object first, set
+ * again when the sprite passes the original's clipping, and set even on the steps a blinking
+ * sprite is not painted. The vertical position includes the sprite's own y offset, which
+ * upstream left out: 22 sprites sat a few pixels off. */
 static void level_draw_objects() {
 	++g_vars.level_draw_counter;
 	for (int i = OBJECTS_COUNT - 1; i >= 0; --i) {
@@ -3283,35 +3728,42 @@ static void level_draw_objects() {
 		if (obj->spr_num == 0xFFFF) {
 			continue;
 		}
+		obj->spr_num &= ~0x2000;
 		if (obj->hit_counter != 0) {
 			--obj->hit_counter;
 		}
-		print_debug(DBG_GAME, "draw obj %d counter %d spr_num %d x_pos %d y_pos %d", i, obj->hit_counter, obj->spr_num, obj->x_pos, obj->y_pos);
-		if (obj->hit_counter != 0 && (g_vars.level_draw_counter & 3) != 0) {
-			continue;
-		}
+		const bool blink = obj->hit_counter != 0 && (g_vars.level_draw_counter & 3) != 0;
 		const int spr_num = obj->spr_num & 0x1FFF;
 		const bool spr_hflip = (obj->spr_num & 0x8000) != 0;
-		int spr_y_pos = obj->y_pos - ((g_vars.tilemap.y << 4) + g_vars.tilemap.scroll_dy);
-		int spr_h = spr_size_tbl[2 * spr_num + 1];
-		spr_y_pos -= spr_h;
-		if (spr_y_pos > TILEMAP_SCREEN_H || spr_y_pos + spr_h < 0) {
-			print_debug(DBG_GAME, "spr_y_pos > TILEMAP_SCREEN_H");
-			continue;
-		}
-		int spr_x_pos = obj->x_pos - ((g_vars.tilemap.x << 4) + g_vars.tilemap.scroll_dx);
-		int spr_w = spr_offs_tbl[2 * spr_num];
+		const int spr_w = spr_size_tbl[2 * spr_num];
+		const int spr_h = spr_size_tbl[2 * spr_num + 1];
+		int x_offs = spr_offs_tbl[2 * spr_num];
 		if (spr_hflip) {
-			spr_w = spr_size_tbl[2 * spr_num] - spr_w;
+			x_offs = (uint8_t)(spr_w - x_offs);
 		}
-		spr_x_pos -= spr_w;
-		if (spr_x_pos > TILEMAP_SCREEN_W || spr_x_pos + spr_w < 0) {
-			print_debug(DBG_GAME, "spr_x_pos > TILEMAP_SCREEN_W");
+		int spr_x_pos = obj->x_pos - (int8_t)x_offs;
+		/* spr_offs_tbl holds the anchor's distance from the sprite's top (height minus the
+		 * original's signed y offset), so this is the bottom edge the original computes */
+		int spr_y_pos = obj->y_pos - spr_offs_tbl[2 * spr_num + 1] + spr_h;
+		if (spr_num != 309) { /* 309 is placed in screen coordinates */
+			spr_x_pos -= (g_vars.tilemap.x << 4) + g_vars.tilemap.scroll_dx;
+			if (spr_x_pos >= TILEMAP_SCREEN_W || spr_x_pos + spr_w < 0) {
+				continue;
+			}
+			spr_y_pos -= (g_vars.tilemap.y << 4) + (uint8_t)g_vars.tilemap.scroll_dy;   /* 2770: an unsigned byte, so a camera left at -4 hides everything */
+			if (spr_y_pos + g_vars.shake_screen_voffset <= 0) {
+				continue;
+			}
+		}
+		spr_y_pos -= spr_h;
+		if (spr_y_pos + g_vars.shake_screen_voffset >= TILEMAP_SCREEN_H) {
 			continue;
 		}
-		video_draw_sprite(spr_num, spr_x_pos, spr_y_pos, spr_hflip);
 		obj->spr_num |= 0x2000;
 		obj->spr_num &= ~0x4000;
+		if (!blink) {
+			video_draw_sprite(spr_num, spr_x_pos, spr_y_pos, spr_hflip);
+		}
 	}
 }
 
@@ -3339,6 +3791,9 @@ static void level_draw_orbs() {
 	}
 }
 
+/* 54BB. A fly keeps its heading for 3 to 10 steps and only then draws new numbers; upstream
+ * drew them every step for every fly, which pulled the game's random sequence away from the
+ * original's as soon as a level had flies in it. */
 static void level_draw_flies() {
 	for (int i = 0; i < 20; ++i) {
 		struct fly_t *p = &g_vars.fly_tbl[i];
@@ -3348,50 +3803,54 @@ static void level_draw_flies() {
 		--p->unk6;
 		if (p->unk6 & 0x80) {
 			p->unk6 = (random_get_number2() & 7) + 3;
+			int8_t x_vel = random_get_number() & 15;
+			if (g_vars.objects_tbl[1].x_pos < ((int16_t)p->x_pos >> 3)) {
+				x_vel = -x_vel;
+			}
+			if (p->unk7 & 7) {
+				x_vel = -x_vel;
+			}
+			int8_t y_vel = random_get_number() & 15;
+			if (g_vars.objects_tbl[1].y_pos < ((int16_t)p->y_pos >> 3) + 32) {
+				y_vel = -y_vel;
+			}
+			if (p->unk7 & 7) {
+				y_vel = -y_vel;
+			}
+			int8_t dx = random_get_number2() & 31;
+			if (x_vel < 0) {
+				dx = -dx;
+			}
+			p->x_delta = dx;
+			int dy = 2;
+			if (x_vel != 0) {
+				dy = ((abs(y_vel) << 3) / abs(x_vel)) & 0xFF;
+			}
+			if (dy >= 32) {
+				dy = 32;
+			}
+			if (y_vel < 0) {
+				dy = -dy;
+			}
+			p->y_delta = dy;
+			if ((g_vars.level_draw_counter & 15) == 0 && (p->unk7 & 7) != 0) {
+				--p->unk7;
+			}
 		}
-		int x_vel = random_get_number() & 15;
-		if (g_vars.objects_tbl[1].x_pos < (p->x_pos >> 3)) {
-			x_vel = -x_vel;
+		const int x = (int16_t)p->x_pos + p->x_delta;
+		if (x >= -32768 && x <= 32767) {   /* 5589: a step that would overflow is not taken */
+			p->x_pos = x;
 		}
-		if (p->unk7 & 7) {
-			x_vel = -x_vel;
-		}
-		int y_vel = random_get_number() & 15;
-		if (g_vars.objects_tbl[1].y_pos < (p->y_pos >> 3)) {
-			y_vel = -y_vel;
-		}
-		if (p->unk7 & 7) {
-			y_vel = -y_vel;
-		}
-		p->x_delta = random_get_number2() & 31;
-		if (x_vel < 0) {
-			p->x_delta = -p->x_delta;
-		}
-		if (x_vel == 0) {
-			p->y_delta = 2;
-		} else {
-			p->y_delta = MIN((abs(y_vel) << 3) / abs(x_vel), 32);
-		}
-		if (y_vel < 0) {
-			p->y_delta = -p->y_delta;
-		}
-		if (p->unk7 & 7) {
-			--p->unk7;
-		}
-		p->x_pos += p->x_delta;
 		p->y_pos += p->y_delta;
-		if (p->unk6) {
-		} else {
-		}
-		const int x_pos = (p->x_pos >> 3) - ((g_vars.tilemap.x << 4) + g_vars.tilemap.scroll_dx);
-		if (x_pos < 0 || x_pos >= TILEMAP_SCREEN_W) {
+		const uint16_t y_pos = ((int16_t)p->y_pos >> 3) - (g_vars.tilemap.y << 4);
+		if (y_pos >= 176) {
 			continue;
 		}
-		const int y_pos = (p->y_pos >> 3) - ((g_vars.tilemap.y << 4) + g_vars.tilemap.scroll_dy);
-		if (y_pos < 0 || y_pos >= TILEMAP_SCREEN_H) {
+		const uint16_t x_pos = ((int16_t)p->x_pos >> 3) - (g_vars.tilemap.x << 4);
+		if (x_pos >= 320) {
 			continue;
 		}
-		video_put_pixel(x_pos, y_pos, 15);
+		video_put_pixel(x_pos, y_pos, (p->unk6 & 1) ? 15 : 14);
 	}
 }
 
@@ -3401,12 +3860,16 @@ static void level_draw_snow() {
 		const uint16_t *p = g_vars.snow.pattern;
 		if (p[0] != 0xFFFF) {
 			if (p[0] < g_vars.snow.counter) {
-				g_vars.snow.value += p[1];
+				g_vars.snow.value += (int16_t)p[1];
 				if (p[3] < g_vars.snow.counter) {
-					g_vars.snow.counter += 3;
+					g_vars.snow.pattern += 3;   /* 392A: on to the next entry of the pattern; upstream bumped the clock instead and the storm never changed */
 				}
 			}
-			g_vars.snow.value = MIN(g_vars.snow.value, p[2]);
+			/* 392F: between nothing and this entry's ceiling */
+			if ((int16_t)g_vars.snow.value < 0) {
+				g_vars.snow.value = 0;
+			}
+			g_vars.snow.value = MIN(g_vars.snow.value, (int16_t)p[2]);
 		}
 	}
 	if (g_vars.snow.value == 0) {
@@ -3459,7 +3922,7 @@ static void level_shake_screen() {
 		g_vars.shake_screen_voffset = 0;
 	} else {
 		if (g_vars.objects_tbl[1].data.p.current_anim_num != 5 && g_vars.objects_tbl[1].data.p.current_anim_num != 32) {
-			g_vars.objects_tbl[1].y_pos -= 12;
+			g_vars.objects_tbl[1].y_pos -= 3;   /* 4C44; upstream had 12, a visible hop on every shake */
 		}
 		++g_vars.shake_screen_counter;
 		g_vars.shake_screen_voffset = g_vars.shake_screen_counter;
@@ -3540,15 +4003,38 @@ static void level_completed_bonuses_animation_fixup_object4_spr_num() {
 	g_vars.objects_tbl[4].spr_num = spr_num;
 }
 
+/* 44FD + 44C1: show the page and wait for one vertical retrace of the 70 Hz screen. The tally
+ * of collected items at the end of a level is paced by this and not by the game's step
+ * timer, so it runs three times faster than play; upstream ran it at the step rate. */
+static void level_sync_retrace() {
+	g_sys.copy_bitmap(g_res.vga, GAME_SCREEN_W, GAME_SCREEN_H);
+	g_sys.update_screen();
+	g_sys.render_clear_sprites();
+	update_input();
+	static uint32_t frac;
+	frac += 286;
+	const int period = 14 + frac / 1000;
+	frac %= 1000;
+	const uint32_t target = g_vars.timestamp + period;
+	const int diff = (int)(target - g_sys.get_timestamp());
+	if (diff > 0) {
+		g_sys.sleep(diff);
+		g_vars.timestamp = target;
+	} else {
+		g_vars.timestamp = g_sys.get_timestamp();
+	}
+}
+
 static int level_completed_bonuses_animation_helper() {
-	int bp = 0;
+	int bp;
 	do {
+		bp = 0;   /* 4E47: the count is of the last pass only */
 		level_update_object_anim(g_vars.objects_tbl[1].data.p.anim);
 		video_clear();
 		level_completed_bonuses_animation_fixup_object4_spr_num();
-		level_draw_objects();
 		level_completed_bonuses_animation_draw_score();
-		level_sync();
+		level_draw_objects();
+		level_sync_retrace();
 		for (int i = 0; i < 20; ++i) {
 			struct object_t *obj = &g_vars.objects_tbl[55 + i];
 			if (obj->spr_num == 0xFFFF) {
@@ -3579,6 +4065,11 @@ static void level_completed_bonuses_animation() {
 		g_vars.light.palette_flag2 = 1;
 		g_vars.light.palette_counter = 0;
 	}
+	/* 316C: everything but the player leaves the stage. Upstream kept the level's items and
+	 * monsters, and those in view were drawn over the tally. */
+	for (int i = 2; i < OBJECTS_COUNT; ++i) {
+		g_vars.objects_tbl[i].spr_num = 0xFFFF;
+	}
 	play_music(15);
 	g_vars.objects_tbl[1].y_pos -= g_vars.tilemap.y << 4;
 	g_vars.objects_tbl[1].x_pos -= g_vars.tilemap.x << 4;
@@ -3600,7 +4091,7 @@ static void level_completed_bonuses_animation() {
 		if (dx < 0) {
 			x_offs = -x_offs;
 		}
-		if (dx >= 2) {
+		if ((uint16_t)dx >= 2) {   /* 4D3D is an unsigned compare: from the left he walks too, upstream jumped him there */
 			x_pos = g_vars.objects_tbl[1].x_pos - x_offs;
 			flag = true;
 		}
@@ -3612,7 +4103,7 @@ static void level_completed_bonuses_animation() {
 		if (dy < 0) {
 			y_offs = -y_offs;
 		}
-		if (dy >= 2) {
+		if ((uint16_t)dy >= 2) {
 			y_pos = g_vars.objects_tbl[1].y_pos - y_offs;
 			flag = true;
 		}
@@ -3710,6 +4201,8 @@ static void level_completed_bonuses_animation() {
 			}
 		}
 	}
+	g_sys.sleep(28);   /* 4EFC: two retraces */
+	g_vars.timestamp = g_sys.get_timestamp();
 	g_vars.objects_tbl[1].data.p.anim = object_anim_tbl[1];
 	do {
 		level_update_object_anim(g_vars.objects_tbl[1].data.p.anim);
@@ -3923,24 +4416,89 @@ void do_gameover_animation() {
 	video_set_sprite_pos_flags(0);
 }
 
-void do_level() {
-	static const uint8_t music_tbl[] = { 9, 9, 0, 0, 0, 13, 4, 4, 10, 13, 16, 16, 16, 9, 14, 4 };
-	play_music(music_tbl[g_vars.level_num]);
-	load_level_data(g_vars.level_num);
+/* Diagnostic: with the debug strip built in, every step of a level's start-up shows itself. */
+#if defined(OF_P2_DEBUG_HUD) && OF_P2_DEBUG_HUD
+extern void of_debug_stage(int n);
+#define STAGE(n) of_debug_stage(n)
+#else
+#define STAGE(n)
+#endif
+
+/* what a saved state does not carry and a restored level needs again: the screen, the panel,
+ * the clocks and the sound */
+void level_after_load(uint32_t elapsed, int music_num) {
 	set_level_palette();
-	video_load_sprites();
-	video_load_front_tiles();
-	video_clear();
-	level_reset();
-	level_reset_objects();
-	level_init_tilemap();
+	if (g_vars.light.state == 1 && g_vars.light.palette_flag1 == 0 && g_vars.light.palette_flag2 == 0) {
+		/* the lights went off a while ago: the fade is over and the dark palette stays */
+		g_sys.set_screen_palette(light_palette_data, 0, 16, 6);
+	}
 	level_clear_panel();
 	level_draw_panel();
-	level_sync();
+	g_vars.tilemap.prev_x = _undefined;   /* draw the whole tilemap, not just what a scroll uncovers */
+	g_vars.tilemap.prev_y = _undefined;
+	g_vars.tilemap.redraw_flag2 = 1;
+	g_vars.timestamp = g_sys.get_timestamp();
+	g_vars.starttime = g_vars.timestamp - elapsed;
+	/* A sound effect from before is not part of the state; cut it. A size of zero ends the channel
+	 * on the next sample. Music is the same track or restarts from its beginning. */
+	static const uint8_t silence[1] = { 0 };
+	g_mix.play_sound(silence, 0, 8000, 0);
+	if (music_num >= 0) {
+		play_music(music_num);
+	}
+}
+
+void level_statics_get(struct savestate_statics_t *s) {
+	s->animated_tiles_flag = animated_tiles_flag;
+	s->tile0_height_override = tile0_height_override;
+	s->bonus_draw_counter = bonus_draw_counter;
+}
+
+void level_statics_set(const struct savestate_statics_t *s) {
+	animated_tiles_flag = (uint8_t)s->animated_tiles_flag;
+	tile0_height_override = s->tile0_height_override;
+	bonus_draw_counter = (uint16_t)s->bonus_draw_counter;
+}
+
+void do_level() {
+	/* a restored state starts the level like any other and then puts itself over the result */
+	const bool resume = savestate_resuming();
+	savestate_set_context(SAVESTATE_LEVEL);
+	static const uint8_t music_tbl[] = { 9, 9, 0, 0, 0, 13, 4, 4, 10, 13, 16, 16, 16, 9, 14, 4 };
+	STAGE(1);
+	play_music(music_tbl[g_vars.level_num]);
+	STAGE(2);
+	load_level_data(g_vars.level_num);
+	STAGE(3);
+	set_level_palette();
+	video_load_sprites();
+	STAGE(4);
+	video_load_front_tiles();
+	STAGE(5);
+	video_clear();
+	level_reset();
+	STAGE(6);
+	level_reset_objects();
+	STAGE(7);
+	level_init_tilemap();
+	STAGE(8);
+	level_clear_panel();
+	level_draw_panel();
+	STAGE(9);
+	if (!resume) {
+		level_sync();   /* a restored level shows its first frame once the state is in */
+	}
+	STAGE(10);
 	g_vars.monster.type10_dist = 0;
 	g_vars.monster.type0_hdir = 0;
 	random_reset();
+	if (resume) {
+		savestate_finish_resume();
+	}
 	while (!g_sys.input.quit) {
+		if (savestate_service_level()) {
+			break;
+		}
 		level_update_objects_hit_animation();
 		level_update_objects_axe();
 		level_update_objects_monsters();
@@ -3971,4 +4529,5 @@ void do_level() {
 		level_update_player_bonuses();
 		level_shake_screen();
 	}
+	savestate_set_context(SAVESTATE_OUTSIDE);
 }
