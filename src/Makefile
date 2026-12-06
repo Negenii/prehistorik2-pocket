@@ -104,7 +104,14 @@ debug: all
 copy: all
 	@MISTER_IP="$(MISTER_IP)" $(SDK_DIR)/platforms/$(TARGET)/copy.sh "$(APP)" "$(OBJ_DIR)/app.elf"
 
-package: all
+# The release ZIP must not carry game data: players build p2.iso from their
+# own Prehistorik 2 files with tools/mkp2.sh or tools/p2-iso.html. Stage
+# without the assets for packaging only; `make` and `make copy` still include
+# them so the SD card is ready to play during development.
+package: $(OBJ_DIR)/app.elf
+	@rm -rf $(ROOT)/build/$(TARGET)/$(APP)
+	@$(SDK_DIR)/platforms/$(TARGET)/image.sh "$(APP)" "$(OBJ_DIR)/app.elf" "$(ROOT)" "$(DIST)"
+	@rm -f $(ROOT)/build/$(TARGET)/$(APP)/Assets/$(APP)/common/*.ofsf
 	@$(ROOT)/scripts/package.sh $(APP)
 
 test: app_pc
