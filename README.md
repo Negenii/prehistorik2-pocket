@@ -79,6 +79,8 @@ Core: `sdk/build/pocket/prehistorik2/`, ready to copy to the SD card. With `p2.i
 
 Engine: [blues](https://github.com/cyxx/blues) by cyxx. No license in its repository, used here with credit in a non-commercial hobby port.
 
+Reference for the difficulty, map and level code screens: [pre2_port](https://github.com/missingno7/pre2_port) by missingno7.
+
 Music player: [libxmp](https://github.com/libxmp/libxmp), MIT. SDK and runtime: [openfpgaOS SDK](https://github.com/openfpgaOS/openfpgaSDK) by ThinkElastic, Apache-2.0, third-party terms in [NOTICE](NOTICE). Font on the image builder page: [Analogue OS font](https://github.com/AbFarid/analogue-os-font) by AbFarid, OFL-1.1.
 
 Prehistorik 2 is (c) 1993 Titus. Unofficial project, not affiliated with the rights holders.
